@@ -44,6 +44,44 @@ function getMatchWinnerChoice(actualResults, homeTeam, awayTeam) {
   return 'Draw';
 }
 
+function formatForDateTimeLocalIST(dateString) {
+  if (!dateString) return '';
+  const d = new Date(dateString);
+  if (isNaN(d.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(d);
+  const getVal = type => parts.find(p => p.type === type)?.value;
+  const hour = getVal('hour') === '24' ? '00' : getVal('hour');
+  return `${getVal('year')}-${getVal('month')}-${getVal('day')}T${hour}:${getVal('minute')}`;
+}
+
+function buildResultsInputMap(matches = []) {
+  const map = {};
+  matches.forEach((m) => {
+    const act = m.actualResults || {};
+    map[m._id] = {
+      homeScore: act.homeScore !== null && act.homeScore !== undefined ? act.homeScore : '',
+      awayScore: act.awayScore !== null && act.awayScore !== undefined ? act.awayScore : '',
+      result: act.result || 'Home',
+      firstGoal: act.firstGoal || 'Home',
+      possession: act.possession || 'Home',
+      yellowCards: act.yellowCards !== null && act.yellowCards !== undefined ? act.yellowCards : '',
+      offsides: act.offsides !== null && act.offsides !== undefined ? act.offsides : '',
+      corners: act.corners !== null && act.corners !== undefined ? act.corners : '',
+      shots: act.shots !== null && act.shots !== undefined ? act.shots : '',
+      wildPredictionCorrectUsers: act.wildPredictionCorrectUsers || []
+    };
+  });
+  return map;
+}
+
 function AdminPanel({ groupId }) {
   const [matchweeks, setMatchweeks] = useState([]);
   const [groupDetails, setGroupDetails] = useState({ members: [], pendingJoins: [], pendingLeaves: [] });
@@ -419,13 +457,13 @@ function AdminPanel({ groupId }) {
     }
     setEditMwForm({
       matchweekNumber: mw.matchweekNumber,
-      deadline: mw.deadline ? new Date(mw.deadline).toISOString().slice(0, 16) : '',
+      deadline: mw.deadline ? formatForDateTimeLocalIST(mw.deadline) : '',
       battleMatchIndex: bIndex,
       matches: mw.matches.map(m => ({
         _id: m._id,
         homeTeam: m.homeTeam,
         awayTeam: m.awayTeam,
-        kickoffTime: m.kickoffTime ? new Date(m.kickoffTime).toISOString().slice(0, 16) : ''
+        kickoffTime: m.kickoffTime ? formatForDateTimeLocalIST(m.kickoffTime) : ''
       }))
     });
   };
@@ -538,23 +576,7 @@ function AdminPanel({ groupId }) {
     setSelectedMw(mw);
     setError('');
     setSuccess('');
-
-    const initialResults = {};
-    mw.matches.forEach((m) => {
-      initialResults[m._id] = {
-        homeScore: m.actualResults.homeScore !== null ? m.actualResults.homeScore : 0,
-        awayScore: m.actualResults.awayScore !== null ? m.actualResults.awayScore : 0,
-        result: m.actualResults.result || 'Home',
-        firstGoal: m.actualResults.firstGoal || 'Home',
-        possession: m.actualResults.possession || 'Home',
-        yellowCards: m.actualResults.yellowCards !== null && m.actualResults.yellowCards !== undefined ? m.actualResults.yellowCards : 0,
-        offsides: m.actualResults.offsides !== null && m.actualResults.offsides !== undefined ? m.actualResults.offsides : 0,
-        corners: m.actualResults.corners !== null && m.actualResults.corners !== undefined ? m.actualResults.corners : 0,
-        shots: m.actualResults.shots !== null && m.actualResults.shots !== undefined ? m.actualResults.shots : 0,
-        wildPredictionCorrectUsers: m.actualResults.wildPredictionCorrectUsers || []
-      };
-    });
-    setResultsInput(initialResults);
+    setResultsInput(buildResultsInputMap(mw.matches));
   };
 
   const handleResultChange = (matchId, field, value) => {
@@ -564,12 +586,16 @@ function AdminPanel({ groupId }) {
     };
 
     if (field === 'homeScore' || field === 'awayScore') {
-      const h = field === 'homeScore' ? Number(value) : Number(updatedMatch.homeScore);
-      const a = field === 'awayScore' ? Number(value) : Number(updatedMatch.awayScore);
-      if (!isNaN(h) && !isNaN(a)) {
-        if (h > a) updatedMatch.result = 'Home';
-        else if (a > h) updatedMatch.result = 'Away';
-        else updatedMatch.result = 'Draw';
+      const hVal = field === 'homeScore' ? value : updatedMatch.homeScore;
+      const aVal = field === 'awayScore' ? value : updatedMatch.awayScore;
+      if (hVal !== '' && hVal !== null && hVal !== undefined && aVal !== '' && aVal !== null && aVal !== undefined) {
+        const h = Number(hVal);
+        const a = Number(aVal);
+        if (!isNaN(h) && !isNaN(a)) {
+          if (h > a) updatedMatch.result = 'Home';
+          else if (a > h) updatedMatch.result = 'Away';
+          else updatedMatch.result = 'Draw';
+        }
       }
     }
 
@@ -653,24 +679,12 @@ function AdminPanel({ groupId }) {
       setSuccess('');
       const res = await api.fetchMatchweekResultsAPI(selectedMw._id);
       setSelectedMw(res.matchweek);
-
-      const updatedInputs = {};
-      res.matchweek.matches.forEach((m) => {
-        updatedInputs[m._id] = {
-          homeScore: m.actualResults?.homeScore !== null && m.actualResults?.homeScore !== undefined ? m.actualResults.homeScore : 0,
-          awayScore: m.actualResults?.awayScore !== null && m.actualResults?.awayScore !== undefined ? m.actualResults.awayScore : 0,
-          result: m.actualResults?.result || 'Home',
-          firstGoal: m.actualResults?.firstGoal || 'Home',
-          possession: m.actualResults?.possession || 'Home',
-          yellowCards: m.actualResults?.yellowCards !== null && m.actualResults?.yellowCards !== undefined ? m.actualResults.yellowCards : 0,
-          offsides: m.actualResults?.offsides !== null && m.actualResults?.offsides !== undefined ? m.actualResults.offsides : 0,
-          corners: m.actualResults?.corners !== null && m.actualResults?.corners !== undefined ? m.actualResults.corners : 0,
-          shots: m.actualResults?.shots !== null && m.actualResults?.shots !== undefined ? m.actualResults.shots : 0,
-          wildPredictionCorrectUsers: m.actualResults?.wildPredictionCorrectUsers || []
-        };
-      });
-      setResultsInput(updatedInputs);
-      setSuccess(res.message || 'Official match results fetched via API successfully!');
+      setResultsInput(buildResultsInputMap(res.matchweek.matches));
+      if (res.updatedCount === 0) {
+        setError(res.message || 'No live or completed match results found yet from the Official Premier League API.');
+      } else {
+        setSuccess(res.message || 'Official match results fetched via API successfully!');
+      }
       await fetchData();
     } catch (err) {
       setError(err.message || 'Failed to fetch match results via API.');
@@ -688,22 +702,7 @@ function AdminPanel({ groupId }) {
         .then(res => {
           if (res && res.matchweek) {
             setSelectedMw(res.matchweek);
-            const updatedInputs = {};
-            res.matchweek.matches.forEach((m) => {
-              updatedInputs[m._id] = {
-                homeScore: m.actualResults?.homeScore !== null && m.actualResults?.homeScore !== undefined ? m.actualResults.homeScore : 0,
-                awayScore: m.actualResults?.awayScore !== null && m.actualResults?.awayScore !== undefined ? m.actualResults.awayScore : 0,
-                result: m.actualResults?.result || 'Home',
-                firstGoal: m.actualResults?.firstGoal || 'Home',
-                possession: m.actualResults?.possession || 'Home',
-                yellowCards: m.actualResults?.yellowCards !== null && m.actualResults?.yellowCards !== undefined ? m.actualResults.yellowCards : 0,
-                offsides: m.actualResults?.offsides !== null && m.actualResults?.offsides !== undefined ? m.actualResults.offsides : 0,
-                corners: m.actualResults?.corners !== null && m.actualResults?.corners !== undefined ? m.actualResults.corners : 0,
-                shots: m.actualResults?.shots !== null && m.actualResults?.shots !== undefined ? m.actualResults.shots : 0,
-                wildPredictionCorrectUsers: m.actualResults?.wildPredictionCorrectUsers || []
-              };
-            });
-            setResultsInput(updatedInputs);
+            setResultsInput(buildResultsInputMap(res.matchweek.matches));
           }
         })
         .catch(err => console.error('Auto API fetch error in Admin Panel:', err));
@@ -1753,7 +1752,9 @@ function AdminPanel({ groupId }) {
       {selectedMw && (() => {
         const allMatchesScored = selectedMw.matches && selectedMw.matches.length > 0 && selectedMw.matches.every(m => {
           const input = resultsInput[m._id];
-          return input && input.homeScore !== null && input.homeScore !== undefined && input.homeScore !== '';
+          return input &&
+            input.homeScore !== null && input.homeScore !== undefined && input.homeScore !== '' &&
+            input.awayScore !== null && input.awayScore !== undefined && input.awayScore !== '';
         });
 
         return (
@@ -1837,7 +1838,7 @@ function AdminPanel({ groupId }) {
                           className="form-input"
                           style={{ width: '60px', textAlign: 'center' }}
                           value={input.homeScore}
-                          onChange={(e) => handleResultChange(mId, 'homeScore', parseInt(e.target.value) || 0)}
+                          onChange={(e) => handleResultChange(mId, 'homeScore', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
                         />
                         <span>-</span>
                         <input
@@ -1846,7 +1847,7 @@ function AdminPanel({ groupId }) {
                           className="form-input"
                           style={{ width: '60px', textAlign: 'center' }}
                           value={input.awayScore}
-                          onChange={(e) => handleResultChange(mId, 'awayScore', parseInt(e.target.value) || 0)}
+                          onChange={(e) => handleResultChange(mId, 'awayScore', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
                         />
                       </div>
                     </div>
@@ -1898,7 +1899,7 @@ function AdminPanel({ groupId }) {
                         className="form-input"
                         style={{ width: '80px', textAlign: 'center' }}
                         value={input.yellowCards}
-                        onChange={(e) => handleResultChange(mId, 'yellowCards', parseInt(e.target.value) || 0)}
+                        onChange={(e) => handleResultChange(mId, 'yellowCards', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
                       />
                     </div>
 
@@ -1910,7 +1911,7 @@ function AdminPanel({ groupId }) {
                         className="form-input"
                         style={{ width: '80px', textAlign: 'center' }}
                         value={input.offsides}
-                        onChange={(e) => handleResultChange(mId, 'offsides', parseInt(e.target.value) || 0)}
+                        onChange={(e) => handleResultChange(mId, 'offsides', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
                       />
                     </div>
 
@@ -1922,7 +1923,7 @@ function AdminPanel({ groupId }) {
                         className="form-input"
                         style={{ width: '80px', textAlign: 'center' }}
                         value={input.corners}
-                        onChange={(e) => handleResultChange(mId, 'corners', parseInt(e.target.value) || 0)}
+                        onChange={(e) => handleResultChange(mId, 'corners', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
                       />
                     </div>
 
@@ -1934,7 +1935,7 @@ function AdminPanel({ groupId }) {
                         className="form-input"
                         style={{ width: '80px', textAlign: 'center' }}
                         value={input.shots}
-                        onChange={(e) => handleResultChange(mId, 'shots', parseInt(e.target.value) || 0)}
+                        onChange={(e) => handleResultChange(mId, 'shots', e.target.value === '' ? '' : parseInt(e.target.value, 10))}
                       />
                     </div>
                   </div>

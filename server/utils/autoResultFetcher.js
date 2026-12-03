@@ -236,77 +236,116 @@ async function finalizeMatchweekScoresInternal(matchweek, group) {
   await matchweek.save();
 }
 
+const recentMwSyncTimestamps = new Map();
+const SYNC_COOLDOWN_MS = 30 * 1000;
+
+/**
+ * Syncs a single active matchweek's match results in parallel and auto-finalizes if all matches are finished.
+ */
+async function syncSingleMatchweek(matchweek, group, options = {}) {
+  if (!matchweek || matchweek.status !== 'active') {
+    return { syncCount: 0, completed: false };
+  }
+
+  const mwIdStr = matchweek._id.toString();
+  const nowMs = Date.now();
+  if (!options.force) {
+    const lastSync = recentMwSyncTimestamps.get(mwIdStr);
+    if (lastSync && (nowMs - lastSync < SYNC_COOLDOWN_MS)) {
+      return { syncCount: 0, completed: false, skippedCooldown: true };
+    }
+  }
+  recentMwSyncTimestamps.set(mwIdStr, nowMs);
+
+  const resolvedGroup = group || (await Group.findById(matchweek.groupId));
+  if (!resolvedGroup) {
+    return { syncCount: 0, completed: false };
+  }
+
+  const now = new Date();
+  let mwModified = false;
+  let syncCount = 0;
+
+  const matchesToFetch = matchweek.matches.filter((match) => {
+    const isMatchFinished = Boolean(match.actualResults && match.actualResults.isFinished === true);
+    const hasNullResult = !match.actualResults || match.actualResults.homeScore === null || match.actualResults.result === null;
+    return !isMatchFinished || hasNullResult;
+  });
+
+  if (matchesToFetch.length > 0) {
+    const results = await Promise.allSettled(
+      matchesToFetch.map(async (match) => {
+        const dateIso = match.kickoffTime ? new Date(match.kickoffTime).toISOString().slice(0, 10) : '';
+        const fetchedStats = await fetchMatchResultStats(match.homeTeam, match.awayTeam, dateIso);
+        return { match, fetchedStats };
+      })
+    );
+
+    for (const outcome of results) {
+      if (outcome.status !== 'fulfilled') continue;
+      const { match, fetchedStats } = outcome.value;
+      if (fetchedStats && fetchedStats.actualResults && fetchedStats.actualResults.homeScore !== null) {
+        match.actualResults = {
+          homeScore: fetchedStats.actualResults.homeScore,
+          awayScore: fetchedStats.actualResults.awayScore,
+          result: fetchedStats.actualResults.result,
+          firstGoal: fetchedStats.actualResults.firstGoal,
+          possession: fetchedStats.actualResults.possession,
+          yellowCards: fetchedStats.actualResults.yellowCards,
+          offsides: fetchedStats.actualResults.offsides,
+          corners: fetchedStats.actualResults.corners,
+          shots: fetchedStats.actualResults.shots,
+          isFinished: Boolean(fetchedStats.actualResults.isFinished),
+          wildPredictionCorrectUsers: match.actualResults?.wildPredictionCorrectUsers || []
+        };
+        mwModified = true;
+        syncCount++;
+        console.log(`[AutoSync] Live API Stats Updated for ${match.homeTeam} ${match.actualResults.homeScore}-${match.actualResults.awayScore} ${match.awayTeam} (Finished: ${match.actualResults.isFinished})`);
+      }
+    }
+  }
+
+  if (mwModified) {
+    await matchweek.save();
+  }
+
+  // Check if ALL matches in this matchweek have officially finished
+  const allMatchesFinished = matchweek.matches.length >= 5 && matchweek.matches.every(m => {
+    if (!m.actualResults || m.actualResults.homeScore === null || m.actualResults.result === null) return false;
+    if (m.actualResults.isFinished === true) return true;
+    const kickoff = m.kickoffTime ? new Date(m.kickoffTime) : null;
+    // Fallback: If 3.5+ hours have elapsed since kickoff and scores are populated, treat as finished
+    return kickoff && (now - kickoff) > (3.5 * 60 * 60 * 1000);
+  });
+
+  let completed = false;
+  if (allMatchesFinished) {
+    console.log(`[AutoSync] All 5 matches finished for Matchweek #${matchweek.matchweekNumber} in group ${resolvedGroup.name}. Auto-scoring, updating standings, and marking matchweek as completed!`);
+    await finalizeMatchweekScoresInternal(matchweek, resolvedGroup);
+    await getPremierLeagueStandings(true).catch(() => {});
+    completed = true;
+  }
+
+  return { syncCount, completed };
+}
+
 /**
  * Main polling routine to check active matchweeks and fetch completed match results
  */
-async function checkAndSyncActiveMatchweeks() {
+async function checkAndSyncActiveMatchweeks(options = {}) {
   try {
     const activeMatchweeks = await Matchweek.find({ status: 'active' });
     if (activeMatchweeks.length === 0) return { syncCount: 0, completedMwCount: 0 };
 
     let syncCount = 0;
     let completedMwCount = 0;
-    const now = new Date();
 
     for (const matchweek of activeMatchweeks) {
       const group = await Group.findById(matchweek.groupId);
       if (!group) continue;
-
-      let mwModified = false;
-
-      for (const match of matchweek.matches) {
-        const kickoffDate = match.kickoffTime ? new Date(match.kickoffTime) : null;
-        const hoursSinceKickoff = kickoffDate ? (now - kickoffDate) / (1000 * 60 * 60) : -1;
-
-        // Fetch API stats if match has kicked off, or is not yet marked finished, or has missing/null result
-        const isLiveWindow = hoursSinceKickoff >= 0 && hoursSinceKickoff <= 12;
-        const isMatchFinished = match.actualResults && match.actualResults.isFinished === true;
-        const hasNullResult = !match.actualResults || match.actualResults.homeScore === null || match.actualResults.result === null;
-
-        if (!isMatchFinished || hasNullResult || isLiveWindow) {
-          const dateIso = match.kickoffTime ? new Date(match.kickoffTime).toISOString().slice(0, 10) : '';
-          const fetchedStats = await fetchMatchResultStats(match.homeTeam, match.awayTeam, dateIso);
-
-          if (fetchedStats && fetchedStats.actualResults && fetchedStats.actualResults.homeScore !== null) {
-            match.actualResults = {
-              homeScore: fetchedStats.actualResults.homeScore,
-              awayScore: fetchedStats.actualResults.awayScore,
-              result: fetchedStats.actualResults.result,
-              firstGoal: fetchedStats.actualResults.firstGoal,
-              possession: fetchedStats.actualResults.possession,
-              yellowCards: fetchedStats.actualResults.yellowCards,
-              offsides: fetchedStats.actualResults.offsides,
-              corners: fetchedStats.actualResults.corners,
-              shots: fetchedStats.actualResults.shots,
-              isFinished: fetchedStats.actualResults.isFinished || false,
-              wildPredictionCorrectUsers: match.actualResults?.wildPredictionCorrectUsers || []
-            };
-            mwModified = true;
-            syncCount++;
-            console.log(`[AutoSync] Live API Stats Updated for ${match.homeTeam} ${match.actualResults.homeScore}-${match.actualResults.awayScore} ${match.awayTeam} (Finished: ${fetchedStats.actualResults.isFinished})`);
-          }
-        }
-      }
-
-      if (mwModified) {
-        await matchweek.save();
-      }
-
-      // Check if ALL matches in this matchweek have officially finished
-      const allMatchesFinished = matchweek.matches.length >= 5 && matchweek.matches.every(m => {
-        if (!m.actualResults || m.actualResults.homeScore === null || m.actualResults.result === null) return false;
-        if (m.actualResults.isFinished === true) return true;
-        const kickoff = m.kickoffTime ? new Date(m.kickoffTime) : null;
-        // Fallback: If 3.5+ hours have elapsed since kickoff and scores are populated, treat as finished
-        return kickoff && (now - kickoff) > (3.5 * 60 * 60 * 1000);
-      });
-
-      if (allMatchesFinished) {
-        console.log(`[AutoSync] All 5 matches finished for Matchweek #${matchweek.matchweekNumber} in group ${group.name}. Auto-scoring, updating standings, and marking matchweek as completed!`);
-        await finalizeMatchweekScoresInternal(matchweek, group);
-        await getPremierLeagueStandings(true);
-        completedMwCount++;
-      }
+      const res = await syncSingleMatchweek(matchweek, group, { force: options.force ?? true });
+      syncCount += res.syncCount || 0;
+      if (res.completed) completedMwCount++;
     }
 
     return { syncCount, completedMwCount };
@@ -336,6 +375,7 @@ function startAutoResultSync(intervalMinutes = 5) {
 }
 
 module.exports = {
+  syncSingleMatchweek,
   checkAndSyncActiveMatchweeks,
   finalizeMatchweekScoresInternal,
   startAutoResultSync

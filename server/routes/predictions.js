@@ -353,16 +353,23 @@ router.get('/matchweek/:matchweekId', auth, async (req, res) => {
       return res.status(403).json({ message: 'Access denied. You are not a member or admin of this group.' });
     }
 
-    const { checkAndSyncActiveMatchweeks } = require('../utils/autoResultFetcher');
+    const { syncSingleMatchweek } = require('../utils/autoResultFetcher');
 
     const { d1, d2 } = getMatchweekDeadlines(matchweek);
     const now = new Date();
     const deadlinePassed = now > d1;
     const secondDeadlinePassed = now > d2;
 
-    // Trigger live match API sync asynchronously in background if deadline 1 has passed
-    if (deadlinePassed) {
-      checkAndSyncActiveMatchweeks().catch(e => console.error('Live sync error:', e));
+    // Sync active matchweek results on load/refresh after deadline 1 (awaited with safety timeout for serverless)
+    if (deadlinePassed && matchweek.status === 'active') {
+      try {
+        await Promise.race([
+          syncSingleMatchweek(matchweek, group),
+          new Promise(resolve => setTimeout(resolve, 6000))
+        ]);
+      } catch (e) {
+        console.error('Live sync error:', e);
+      }
     }
 
     let predictions = await Prediction.find({ groupId, matchweekId: req.params.matchweekId })
@@ -494,7 +501,7 @@ router.get('/matchweek/:matchweekId', auth, async (req, res) => {
 
     // If requesting user submitted before Deadline 1 OR Deadline 2 has passed, reveal all 5 match predictions for all users
     if (isRequestingUserSubmittedBeforeD1 || secondDeadlinePassed) {
-      return res.json({ deadlinePassed: true, secondDeadlinePassed, predictions: formattedAllPredictions });
+      return res.json({ deadlinePassed: true, secondDeadlinePassed, predictions: formattedAllPredictions, matchweek });
     }
 
     // For autofilled users before Deadline 2 passes: hide predictions for Matches 4 & 5 of other users
@@ -551,7 +558,7 @@ router.get('/matchweek/:matchweekId', auth, async (req, res) => {
       };
     });
 
-    res.json({ deadlinePassed: true, secondDeadlinePassed, predictions: processedPredictions });
+    res.json({ deadlinePassed: true, secondDeadlinePassed, predictions: processedPredictions, matchweek });
   } catch (error) {
     res.status(500).json({ message: 'Server error retrieving predictions.', error: error.message });
   }

@@ -14,6 +14,7 @@ const MatchSchema = new mongoose.Schema({
     offsides: { type: Number, default: null },
     corners: { type: Number, default: null },
     shots: { type: Number, default: null },
+    isFinished: { type: Boolean, default: false },
     wildPredictionCorrectUsers: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   },
   wildPredictionDetails: { type: String, default: 'Optional Wild Prediction' }

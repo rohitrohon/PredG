@@ -256,8 +256,9 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
   const fetchPredictions = async (mwId) => {
     try {
       setError('');
-      const [data, myData, freshMws] = await Promise.all([
-        api.getMatchweekPredictions(mwId, groupId),
+      // Fetch predictions first so server-side live match result sync finishes before reading updated matchweek scores
+      const data = await api.getMatchweekPredictions(mwId, groupId);
+      const [myData, freshMws] = await Promise.all([
         api.getMyPredictions(mwId, groupId).catch(() => null),
         api.getMatchweeks(groupId).catch(() => null)
       ]);
@@ -270,6 +271,8 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
       if (freshMws) {
         const visible = freshMws.filter(mw => mw.status !== 'draft');
         setMatchweeks(visible);
+      } else if (data?.matchweek) {
+        setMatchweeks(prev => prev.map(mw => (mw._id === data.matchweek._id ? data.matchweek : mw)));
       }
       setLastUpdated(new Date());
     } catch (err) {

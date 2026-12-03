@@ -64,8 +64,36 @@ const { checkAndSyncActiveMatchweeks } = require('../utils/autoResultFetcher');
 // @access  Private
 router.post('/auto-sync-now', auth, async (req, res) => {
   try {
-    const result = await checkAndSyncActiveMatchweeks();
+    const result = await checkAndSyncActiveMatchweeks({ force: true });
     res.json({ message: 'Auto-sync cycle executed successfully.', ...result });
+  } catch (error) {
+    res.status(500).json({ message: 'Error running auto-sync.', error: error.message });
+  }
+});
+
+// @route   GET api/admin/auto-sync-now
+// @desc    Vercel Cron endpoint for periodic result sync
+// @access  Cron / Private
+router.get('/auto-sync-now', async (req, res) => {
+  const isVercelCron = Boolean(req.headers['x-vercel-cron']);
+  const cronSecret = process.env.CRON_SECRET;
+  const authHeader = req.headers.authorization || '';
+  const hasValidCronSecret = cronSecret && authHeader === `Bearer ${cronSecret}`;
+
+  if (!isVercelCron && !hasValidCronSecret) {
+    return auth(req, res, async () => {
+      try {
+        const result = await checkAndSyncActiveMatchweeks({ force: true });
+        res.json({ message: 'Auto-sync cycle executed successfully.', ...result });
+      } catch (error) {
+        res.status(500).json({ message: 'Error running auto-sync.', error: error.message });
+      }
+    });
+  }
+
+  try {
+    const result = await checkAndSyncActiveMatchweeks({ force: true });
+    res.json({ message: 'Cron auto-sync cycle executed successfully.', ...result });
   } catch (error) {
     res.status(500).json({ message: 'Error running auto-sync.', error: error.message });
   }
@@ -188,12 +216,20 @@ router.post('/matchweek/:id/fetch-results', [auth, verifyMwGroupAdmin], async (r
 
   try {
     let updatedCount = 0;
-    
-    for (const match of matchweek.matches) {
-      const dateIso = match.kickoffTime ? new Date(match.kickoffTime).toISOString().slice(0, 10) : '';
-      const fetchedStats = await fetchMatchResultStats(match.homeTeam, match.awayTeam, dateIso);
 
-      if (fetchedStats && fetchedStats.actualResults && fetchedStats.actualResults.homeScore !== null) {
+    const results = await Promise.allSettled(
+      matchweek.matches.map(async (match) => {
+        const dateIso = match.kickoffTime ? new Date(match.kickoffTime).toISOString().slice(0, 10) : '';
+        const fetchedStats = await fetchMatchResultStats(match.homeTeam, match.awayTeam, dateIso);
+        return { match, fetchedStats };
+      })
+    );
+
+    for (const outcome of results) {
+      if (outcome.status !== 'fulfilled') continue;
+      const { match, fetchedStats } = outcome.value;
+
+      if (fetchedStats && fetchedStats.actualResults && fetchedStats.actualResults.homeScore !== null && fetchedStats.actualResults.homeScore !== undefined) {
         match.actualResults = {
           homeScore: fetchedStats.actualResults.homeScore,
           awayScore: fetchedStats.actualResults.awayScore,
@@ -204,6 +240,7 @@ router.post('/matchweek/:id/fetch-results', [auth, verifyMwGroupAdmin], async (r
           offsides: fetchedStats.actualResults.offsides,
           corners: fetchedStats.actualResults.corners,
           shots: fetchedStats.actualResults.shots,
+          isFinished: Boolean(fetchedStats.actualResults.isFinished),
           wildPredictionCorrectUsers: match.actualResults?.wildPredictionCorrectUsers || []
         };
         updatedCount++;
@@ -242,6 +279,7 @@ router.post('/matchweek/:id/reset-results', [auth, verifyMwGroupAdmin], async (r
         offsides: null,
         corners: null,
         shots: null,
+        isFinished: false,
         wildPredictionCorrectUsers: []
       };
     });
@@ -273,9 +311,13 @@ router.post('/matchweek/:id/results', [auth, verifyMwGroupAdmin], async (req, re
       const matchIdStr = m._id.toString();
       if (matchesResults && matchesResults[matchIdStr]) {
         const resObj = matchesResults[matchIdStr];
-        m.actualResults = {
-          homeScore: parseScore(resObj.homeScore),
-          awayScore: parseScore(resObj.awayScore),
+        const parsedHome = parseScore(resObj.homeScore);
+        const parsedAway = parseScore(resObj.awayScore);
+        const hasScore = parsedHome !== null && parsedAway !== null;
+
+        m.actualResults = hasScore ? {
+          homeScore: parsedHome,
+          awayScore: parsedAway,
           result: parseStr(resObj.result),
           firstGoal: parseStr(resObj.firstGoal),
           possession: parseStr(resObj.possession),
@@ -283,7 +325,19 @@ router.post('/matchweek/:id/results', [auth, verifyMwGroupAdmin], async (req, re
           offsides: parseScore(resObj.offsides),
           corners: parseScore(resObj.corners),
           shots: parseScore(resObj.shots),
-          isFinished: resObj.isFinished !== undefined ? Boolean(resObj.isFinished) : (parseScore(resObj.homeScore) !== null && parseStr(resObj.result) !== null),
+          isFinished: resObj.isFinished !== undefined ? Boolean(resObj.isFinished) : true,
+          wildPredictionCorrectUsers: Array.isArray(resObj.wildPredictionCorrectUsers) ? resObj.wildPredictionCorrectUsers : []
+        } : {
+          homeScore: null,
+          awayScore: null,
+          result: null,
+          firstGoal: null,
+          possession: null,
+          yellowCards: null,
+          offsides: null,
+          corners: null,
+          shots: null,
+          isFinished: false,
           wildPredictionCorrectUsers: Array.isArray(resObj.wildPredictionCorrectUsers) ? resObj.wildPredictionCorrectUsers : []
         };
       }

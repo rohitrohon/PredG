@@ -21,7 +21,13 @@ const TEAM_ALIASES = {
   'newcastle': 'newcastle united',
   'leicester': 'leicester city',
   'ipswich': 'ipswich town',
-  'forest': 'nottingham forest'
+  'forest': 'nottingham forest',
+  'nottm forest': 'nottingham forest',
+  "nott'm forest": 'nottingham forest',
+  'leeds': 'leeds united',
+  'bournemouth': 'afc bournemouth',
+  'coventry': 'coventry city',
+  'hull': 'hull city'
 };
 
 function normalizeTeamName(name) {
