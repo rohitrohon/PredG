@@ -334,7 +334,8 @@ function Results({ groupId, user }) {
 
       const categoriesSum = ptsResultFinal + ptsScorelineFinal + ptsFirstGoalFinal + ptsPossessionFinal + ptsWildFinal;
       const pointsBeforeSuper = (categoriesSum + bonusPoints + matchGamblePoints) * totalMultiplier;
-      const totalMatchPoints = Math.round(pointsBeforeSuper * superBonusMult);
+      const penaltyPoints = Math.abs(Number(matchPred.postDeadlinePenalty) || 0);
+      const totalMatchPoints = Math.round(pointsBeforeSuper * superBonusMult) - penaltyPoints;
 
       const tags = [];
       if (isCaptain) tags.push(<span key="cap" className="badge badge-info" style={{ fontSize: '0.55rem', padding: '0.05rem 0.25rem', color: '#000000', backgroundColor: 'rgba(0,0,0,0.08)', borderColor: 'rgba(0,0,0,0.25)', fontWeight: 800 }}>C</span>);
@@ -348,6 +349,9 @@ function Results({ groupId, user }) {
         if (hasShield && correctCats < 3) {
           tags.push(<span key="shi" className="badge badge-info" style={{ fontSize: '0.55rem', padding: '0.05rem 0.25rem', color: '#000000', backgroundColor: 'rgba(0,0,0,0.08)', borderColor: 'rgba(0,0,0,0.25)', fontWeight: 800 }}>🛡️ Shielded</span>);
         }
+      }
+      if (penaltyPoints > 0) {
+        tags.push(<span key="pen" className="badge badge-danger" style={{ fontSize: '0.55rem', padding: '0.05rem 0.25rem', color: '#ffffff', backgroundColor: '#ef4444', borderColor: 'rgba(0,0,0,0.25)', fontWeight: 800 }}>-{penaltyPoints} Penalty</span>);
       }
 
       return {

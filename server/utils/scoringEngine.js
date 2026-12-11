@@ -245,10 +245,11 @@ function scoreUserPrediction(predictionDoc, matchweekDoc, distribution, totalPla
     const gotSuperBonus = correctCategoriesCount === 5;
     const superBonusMult = gotSuperBonus ? 1.5 : 1;
 
-    // Match Points = (Points from all 5 Categories (with Bombs) + Bonus + Gamble Points) * Captain * Double * Triple * SuperBonus
+    // Match Points = (Points from all 5 Categories (with Bombs) + Bonus + Gamble Points) * Captain * Double * Triple * SuperBonus - PostDeadlinePenalty
     const categoriesSum = finalPtsResult + finalPtsScoreline + finalPtsFirstGoal + finalPtsPossession + finalPtsWild;
     const pointsBeforeSuperBonus = (categoriesSum + bonusPoints + matchGamblePoints) * totalMultiplier;
-    const totalMatchPoints = Math.round(pointsBeforeSuperBonus * superBonusMult);
+    const penaltyPoints = Math.abs(Number(singlePred.postDeadlinePenalty) || 0);
+    const totalMatchPoints = Math.round(pointsBeforeSuperBonus * superBonusMult) - penaltyPoints;
 
     matchResults.push({
       matchId: singlePred.matchId,
@@ -272,8 +273,10 @@ function scoreUserPrediction(predictionDoc, matchweekDoc, distribution, totalPla
         superBonusMult: superBonusMult,
         baseCore: categoriesSum,
         gamble: matchGamblePoints,
+        penalty: penaltyPoints,
         total: totalMatchPoints
       },
+      isPostDeadlineEdited: Boolean(singlePred.isPostDeadlineEdited),
       multiplier: totalMultiplier * superBonusMult,
       correctCategoriesCount
     });

@@ -10,7 +10,9 @@ const SingleMatchPredictionSchema = new mongoose.Schema({
   possession: { type: String, enum: ['Home', 'Away', 'Equal'], required: true },
   wildPredictionCategory: { type: String, enum: ['None', 'Yellow Cards', 'Offsides', 'Corners', 'Total Shots'], default: 'None' },
   wildPredictionValue: { type: Number, default: 0 },
-  isAutofilled: { type: Boolean, default: false }
+  isAutofilled: { type: Boolean, default: false },
+  isPostDeadlineEdited: { type: Boolean, default: false },
+  postDeadlinePenalty: { type: Number, default: 0 }
 });
 
 const PredictionSchema = new mongoose.Schema({
@@ -53,7 +55,9 @@ const PredictionSchema = new mongoose.Schema({
     category: { type: String, default: null }
   }],
   totalPointsScored: { type: Number, default: 0 },
-  battlePointsScored: { type: Number, default: 0 }
+  battlePointsScored: { type: Number, default: 0 },
+  postDeadlineEditedCount: { type: Number, default: 0 },
+  postDeadlinePenaltyTotal: { type: Number, default: 0 }
 }, { timestamps: true });
 
 // Ensure unique predictions per user per matchweek in a group

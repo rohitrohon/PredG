@@ -210,7 +210,6 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [timeRemaining, setTimeRemaining] = useState('');
-  const [secondDeadlineTimeRemaining, setSecondDeadlineTimeRemaining] = useState('');
   const [showDeadlineModal, setShowDeadlineModal] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [showFloatingOverview, setShowFloatingOverview] = useState(true);
@@ -282,21 +281,21 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
   };
 
   const selectedMw = matchweeks.find(mw => (mw._id?._id || mw._id)?.toString() === selectedMwId?.toString());
-  const kickoff1 = selectedMw?.matches && selectedMw.matches[0] && selectedMw.matches[0].kickoffTime
-    ? new Date(selectedMw.matches[0].kickoffTime)
+  const kickoffTimes = (selectedMw?.matches || [])
+    .map(m => (m.kickoffTime ? new Date(m.kickoffTime) : null))
+    .filter(d => d && !isNaN(d.getTime()));
+  const earliestKickoff = kickoffTimes.length > 0
+    ? new Date(Math.min(...kickoffTimes.map(d => d.getTime())))
     : null;
   const adminDeadline = selectedMw?.deadline ? new Date(selectedMw.deadline) : null;
-  const d1Time = kickoff1 && adminDeadline
-    ? (kickoff1 < adminDeadline ? kickoff1 : adminDeadline)
-    : (kickoff1 || adminDeadline);
-
-  const kickoff4 = selectedMw?.matches && selectedMw.matches[3] && selectedMw.matches[3].kickoffTime
-    ? new Date(selectedMw.matches[3].kickoffTime)
-    : d1Time;
-  const d2Time = kickoff4 && d1Time && kickoff4 < d1Time ? d1Time : kickoff4;
+  const d1Time = earliestKickoff && adminDeadline
+    ? (earliestKickoff < adminDeadline ? earliestKickoff : adminDeadline)
+    : (earliestKickoff || adminDeadline);
 
   const deadlinePassed = Boolean(predictionData?.deadlinePassed || (d1Time && new Date() >= d1Time));
-  const secondDeadlinePassed = Boolean(predictionData?.secondDeadlinePassed || (d2Time && new Date() >= d2Time));
+  const hasUpcomingMatches = Boolean(
+    selectedMw?.matches && selectedMw.matches.some(m => m.kickoffTime && new Date() < new Date(m.kickoffTime))
+  );
 
   // Auto-fallback if selectedMwId is invalid or deleted
   useEffect(() => {
@@ -334,32 +333,6 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
     return () => clearInterval(interval);
   }, [selectedMw, deadlinePassed, selectedMwId, d1Time]);
 
-  // Countdown timer for 2nd deadline (Match #4 kickoff) for autofilled users after deadline 1
-  useEffect(() => {
-    if (!deadlinePassed || secondDeadlinePassed || !d2Time) {
-      setSecondDeadlineTimeRemaining('');
-      return;
-    }
-
-    const updateTimer = () => {
-      const diff = d2Time - new Date();
-      if (diff <= 0) {
-        setSecondDeadlineTimeRemaining('LOCKED');
-        fetchPredictions(selectedMwId);
-      } else {
-        const hours = Math.floor(diff / (1000 * 60 * 60));
-        const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
-        const seconds = Math.floor((diff % (1000 * 60)) / 1000);
-        setSecondDeadlineTimeRemaining(`${hours}h ${minutes}m ${seconds}s`);
-      }
-    };
-
-    updateTimer();
-    const interval = setInterval(updateTimer, 1000);
-
-    return () => clearInterval(interval);
-  }, [deadlinePassed, secondDeadlinePassed, d2Time, selectedMwId]);
-
   if (loading) {
     return <div style={{ textAlign: 'center', padding: '2rem' }}>Loading Live shootout...</div>;
   }
@@ -395,14 +368,6 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
   const isUserSubmitted = Boolean(
     (myPredictionDoc && myPredictionDoc.isSubmitted) ||
     (myPredDocFromList && myPredDocFromList.isSubmitted)
-  );
-
-  const currentUserPredDoc = myPredDocFromList || myPredictionDoc;
-  const isCurrentUserAutofilled = Boolean(
-    currentUserPredDoc && (
-      currentUserPredDoc.isAutofilled ||
-      (currentUserPredDoc.predictions && currentUserPredDoc.predictions.length >= 3 && currentUserPredDoc.predictions.slice(0, 3).every(mP => isSingleMatchDefaultPattern(mP)))
-    )
   );
 
   const submittedPredictions = rawPredictions
@@ -522,7 +487,8 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
       const superBonusMult = gotSuperBonus ? 1.5 : 1;
 
       const categoriesSum = ptsResultFinal + ptsScorelineFinal + ptsFirstGoalFinal + ptsPossessionFinal + ptsWildFinal;
-      const matchTotal = Math.round((categoriesSum + bonusPoints + matchGamblePoints) * totalMultiplier * superBonusMult);
+      const penaltyPoints = Math.abs(Number(p.postDeadlinePenalty) || 0);
+      const matchTotal = Math.round((categoriesSum + bonusPoints + matchGamblePoints) * totalMultiplier * superBonusMult) - penaltyPoints;
       matchScores[mId] = matchTotal;
       totalLiveScore += matchTotal;
     });
@@ -663,37 +629,37 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', fontSize: '0.9rem', color: 'var(--text-main)' }}>
 
-              {/* 1st Main Deadline */}
+              {/* Main Deadline */}
               <div style={{ background: 'rgba(255,255,255,0.03)', padding: '1rem', borderRadius: '10px', borderLeft: '4px solid var(--primary)' }}>
-                <h4 style={{ color: 'var(--primary)', marginBottom: '0.5rem', fontSize: '1rem' }}>⏰ 1st Main Deadline (Game 1 Kickoff)</h4>
-                <p>The primary prediction deadline locks exactly at the <strong>kickoff time of Game 1</strong> in the matchweek.</p>
+                <h4 style={{ color: 'var(--primary)', marginBottom: '0.5rem', fontSize: '1rem' }}>⏰ Single Main Deadline (Game 1 Kickoff)</h4>
+                <p>There is only <strong>one main prediction deadline</strong>, locking at the <strong>kickoff time of Game 1</strong> in the matchweek.</p>
                 <p style={{ marginTop: '0.35rem', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-                  Players must submit their full prediction form (scores, safe bet, result, first goal, possession, wild category, captain, gamble & power-ups) before Game 1 starts.
+                  Players should submit their full prediction form (scores, safe bet, result, first goal, possession, wild category, captain, gamble &amp; power-ups) before Game 1 kicks off.
                 </p>
               </div>
 
               {/* Intelligent Autofill */}
               <div style={{ background: 'rgba(255,255,255,0.03)', padding: '1rem', borderRadius: '10px', borderLeft: '4px solid var(--warning)' }}>
                 <h4 style={{ color: 'var(--warning)', marginBottom: '0.5rem', fontSize: '1rem' }}>🤖 How Intelligent Autofill Works</h4>
-                <p style={{ marginBottom: '0.4rem' }}>If a player <strong>misses the 1st Main Deadline</strong> without submitting, default predictions are automatically generated using the following rules:</p>
+                <p style={{ marginBottom: '0.4rem' }}>If a player <strong>misses the Main Deadline</strong> without submitting, default predictions are automatically generated for all 5 matches:</p>
                 <ul style={{ paddingLeft: '1.2rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.85rem' }}>
-                  <li>Team positioned higher in the points table at the start of the matchweek will be autofilled for <strong>Match Result, First Goal, and Greater Possession</strong>.</li>
-                  <li>Scoreline will be filled <strong>3-0</strong> in favour of the higher ranked team.</li>
-                  <li><strong>Safe bet</strong> will always be set for the Home team and <strong>Wild Category</strong> will remain None.</li>
-                  <li><strong>Captain</strong> will be selected as the last match of the matchweek, so that it can be edited before the second deadline.</li>
-                  <li><strong>Gamble</strong> and other features remain unselected.</li>
+                  <li>Team positioned higher in the points table at the start of the matchweek is autofilled for <strong>Match Result, First Goal, and Greater Possession</strong>.</li>
+                  <li>Scoreline is filled <strong>3-0</strong> in favour of the higher ranked team.</li>
+                  <li><strong>Safe bet</strong> is set for the Home team and <strong>Wild Category</strong> remains None.</li>
+                  <li><strong>Captain</strong> defaults to the last match; <strong>Gamble</strong> and <strong>Power-Ups</strong> remain unselected.</li>
                 </ul>
               </div>
 
-              {/* 2nd Chance Deadline & Selective Reveal */}
+              {/* Post-Deadline Edits, Penalty & Per-Game Reveal */}
               <div style={{ background: 'rgba(255,255,255,0.03)', padding: '1rem', borderRadius: '10px', borderLeft: '4px solid var(--success)' }}>
-                <h4 style={{ color: 'var(--success)', marginBottom: '0.5rem', fontSize: '1rem' }}>🔄 2nd Chance Deadline & Prediction Reveal Rules</h4>
-                <p style={{ marginBottom: '0.4rem' }}>If a player missed the 1st Main Deadline and received autofilled default predictions, they are granted a <strong>Second Chance Window</strong>:</p>
+                <h4 style={{ color: 'var(--success)', marginBottom: '0.5rem', fontSize: '1rem' }}>🔄 Post-Deadline Match Edits &amp; Per-Game Privacy</h4>
+                <p style={{ marginBottom: '0.4rem' }}>After the Main Deadline, <strong>everyone</strong> (whether submitted before the deadline or autofilled) can still edit any match before its <strong>individual kickoff time</strong> by paying a points penalty:</p>
                 <ul style={{ paddingLeft: '1.2rem', marginTop: '0.4rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.85rem' }}>
-                  <li><strong>Games 1, 2 & 3:</strong> Permanently locked with their autofilled predictions.</li>
-                  <li><strong>Games 4 & 5:</strong> Editable in the Prediction tab until the <strong>2nd Chance Deadline</strong> (Game 4 Kickoff time).</li>
-                  <li><strong>🔒 Prediction Reveal Privacy:</strong> For players who submitted before the 1st deadline, all 5 match predictions are revealed immediately. For autofilled players, predictions for Games 1, 2 & 3 are revealed after 1st deadline, while predictions for Games 4 & 5 remain hidden (<code>🔒 Hidden</code>) until the 2nd Chance Deadline passes.</li>
-                  <li><strong>🤖 Autofilled Indicator:</strong> Players with system default predictions are marked with a <strong>🤖 Autofilled</strong> badge in the standings and breakdown matrix tables.</li>
+                  <li><strong>Penalty Schedule:</strong> 1 match changed = <strong>-50 pts</strong> | 2 matches = <strong>-75 pts</strong> | 3 matches = <strong>-100 pts</strong> | 4 matches = <strong>-125 pts</strong>.</li>
+                  <li><strong>Captain, Gamble &amp; Power-Ups:</strong> Locked if applied to a kicked-off match. If applied to an upcoming match, they can be shifted to another upcoming match (counts <strong>both</strong> source and destination matches as modified). Gamble points cannot be changed, and already-activated Power-Ups cannot be deactivated. New Power-Ups can also be activated on upcoming matches (deducts Battle Points and counts that match as modified).</li>
+                  <li><strong>Applied After Multipliers:</strong> Penalties are deducted <em>after</em> Captain (2x), Double (2x), Triple (3x), and Super Bonus (1.5x) multipliers (e.g., 170 × 2 − 50 = 290 pts).</li>
+                  <li><strong>🔒 Per-Game Prediction Reveal:</strong> Everyone&apos;s prediction values for each match stay hidden (<code>🔒 Hidden</code>) until that specific game kicks off.</li>
+                  <li><strong>🤖 Autofilled Indicator:</strong> Players with system default predictions are marked with a <strong>🤖 Autofilled</strong> badge.</li>
                 </ul>
               </div>
 
@@ -862,82 +828,61 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
       {/* AFTER DEADLINE ACTIVE VIEW */}
       {deadlinePassed && selectedMw && (
         <>
-          {/* 2ND DEADLINE COUNTDOWN BANNER FOR AUTOFILLED USERS */}
-          {!secondDeadlinePassed && isCurrentUserAutofilled && (
+          {/* POST-DEADLINE UPCOMING MATCH EDIT BANNER */}
+          {hasUpcomingMatches && (
             <div className="card" style={{
-              background: 'linear-gradient(135deg, rgba(245, 158, 11, 0.15) 0%, rgba(234, 88, 12, 0.15) 100%)',
-              border: '1px solid rgba(245, 158, 11, 0.4)',
+              background: 'linear-gradient(135deg, rgba(245, 158, 11, 0.12) 0%, rgba(56, 189, 248, 0.08) 100%)',
+              border: '1px solid rgba(245, 158, 11, 0.35)',
               borderRadius: '12px',
-              padding: '1rem 1.25rem',
+              padding: '0.9rem 1.25rem',
               marginBottom: '1.25rem',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
               flexWrap: 'wrap',
-              gap: '1rem',
-              boxShadow: '0 4px 20px rgba(245, 158, 11, 0.15)'
+              gap: '1rem'
             }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
                 <div style={{
                   background: 'rgba(245, 158, 11, 0.2)',
-                  padding: '0.6rem',
+                  padding: '0.5rem',
                   borderRadius: '10px',
                   color: '#f59e0b',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center'
                 }}>
-                  <Clock size={22} />
+                  <Clock size={20} />
                 </div>
                 <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                    <h4 style={{ margin: 0, fontWeight: 700, fontSize: '0.95rem', color: '#f59e0b' }}>
-                      2nd Deadline Window Active
-                    </h4>
-                    <span className="badge badge-warning" style={{ fontSize: '0.65rem', textTransform: 'uppercase' }}>Autofill Edit</span>
-                  </div>
-                  <p style={{ margin: '0.25rem 0 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                    Your predictions were autofilled. You can update predictions for matches 4 & 5 before Match #4 kickoff!
+                  <h4 style={{ margin: 0, fontWeight: 700, fontSize: '0.92rem', color: '#f59e0b' }}>
+                    Pre-Kickoff Picks Hidden • Penalty Edits Open
+                  </h4>
+                  <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                    Picks for upcoming matches are hidden until kickoff. Anyone can edit an upcoming match before kickoff for a penalty (-50 / -75 / -100 / -125).
                   </p>
                 </div>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
-                <div style={{
-                  background: 'rgba(0, 0, 0, 0.3)',
-                  border: '1px solid rgba(245, 158, 11, 0.3)',
-                  borderRadius: '8px',
-                  padding: '0.4rem 0.85rem',
-                  textAlign: 'center'
-                }}>
-                  <small style={{ display: 'block', fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                    2nd Deadline Countdown
-                  </small>
-                  <span style={{ fontFamily: 'monospace', fontSize: '1.1rem', fontWeight: 800, color: '#f59e0b' }}>
-                    {secondDeadlineTimeRemaining || 'Calculating...'}
-                  </span>
-                </div>
-
-                {onNavigateToPredictions && (
-                  <button
-                    type="button"
-                    onClick={onNavigateToPredictions}
-                    className="btn btn-warning"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '0.4rem',
-                      fontWeight: 700,
-                      fontSize: '0.85rem',
-                      padding: '0.5rem 1rem',
-                      borderRadius: '8px',
-                      cursor: 'pointer'
-                    }}
-                  >
-                    <Edit3 size={15} /> Edit Matches 4 & 5
-                  </button>
-                )}
-              </div>
+              {onNavigateToPredictions && (
+                <button
+                  type="button"
+                  onClick={onNavigateToPredictions}
+                  className="btn btn-warning"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.4rem',
+                    fontWeight: 700,
+                    fontSize: '0.82rem',
+                    padding: '0.45rem 0.95rem',
+                    borderRadius: '8px',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <Edit3 size={14} /> Edit Upcoming Matches
+                </button>
+              )}
             </div>
           )}
 
@@ -1329,7 +1274,8 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
                           const superBonusMult = gotSuperBonus ? 1.5 : 1;
 
                           const categoriesSum = ptsResultFinal + ptsScorelineFinal + ptsFirstGoalFinal + ptsPossessionFinal + ptsWildFinal;
-                          let matchTotal = Math.round((categoriesSum + bonusPoints + matchGamblePoints) * totalMultiplier * superBonusMult);
+                          const penaltyPoints = Math.abs(Number(matchPred.postDeadlinePenalty) || 0);
+                          let matchTotal = Math.round((categoriesSum + bonusPoints + matchGamblePoints) * totalMultiplier * superBonusMult) - penaltyPoints;
 
                           // Render labels
                           let nameLabel = predDoc.userId?.username || predDoc.userId?.name || 'Unknown';
@@ -1345,30 +1291,17 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
                               tags.push(<span key="shi" className="badge badge-info" style={{ fontSize: '0.55rem', padding: '0.05rem 0.25rem', color: '#000000', backgroundColor: 'rgba(0,0,0,0.08)', borderColor: 'rgba(0,0,0,0.25)', fontWeight: 800 }}>🛡️ Shielded</span>);
                             }
                           }
-
-                          const matchIndex = selectedMw?.matches ? selectedMw.matches.findIndex(m => m._id && m._id.toString() === mId) : -1;
+                          if (penaltyPoints > 0) {
+                            tags.push(<span key="pen" className="badge badge-danger" style={{ fontSize: '0.55rem', padding: '0.05rem 0.25rem', color: '#ffffff', backgroundColor: '#ef4444', borderColor: 'rgba(0,0,0,0.25)', fontWeight: 800 }}>-{penaltyPoints} Penalty</span>);
+                          }
 
                           const isDocAutofilledPattern = predDoc.isAutofilled || Boolean(
                             predDoc.predictions && predDoc.predictions.length >= 3 && predDoc.predictions.slice(0, 3).every(mP => isSingleMatchDefaultPattern(mP))
                           );
 
-                          let isMatchAutofilled = false;
-
-                          if (isDocAutofilledPattern) {
-                            if (matchIndex >= 0 && matchIndex < 3) {
-                              isMatchAutofilled = true;
-                            } else if (matchIndex >= 3) {
-                              if (matchPred?.isAutofilled === true) {
-                                isMatchAutofilled = true;
-                              } else {
-                                isMatchAutofilled = isSingleMatchDefaultPattern(matchPred);
-                              }
-                            } else {
-                              isMatchAutofilled = true;
-                            }
-                          } else if (matchPred?.isAutofilled === true) {
-                            isMatchAutofilled = true;
-                          }
+                          const isMatchAutofilled = matchPred?.isAutofilled === true || Boolean(
+                            isDocAutofilledPattern && matchPred?.isAutofilled !== false && isSingleMatchDefaultPattern(matchPred)
+                          );
 
                           const isCurrentPredDocUser = (predDoc.userId?._id ? predDoc.userId._id.toString() : predDoc.userId?.toString()) === currentUserId?.toString();
 
@@ -1406,7 +1339,7 @@ function Live({ groupId, user, onNavigateToPredictions, tableZoom = '100', setTa
                               }}>
                                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
                                   {matchPred.isLockedWindow || matchPred.result === 'Locked' ? (
-                                    <span style={{ fontWeight: 600, fontSize: '0.8rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>🔒 Hidden (2nd Window)</span>
+                                    <span style={{ fontWeight: 600, fontSize: '0.8rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>🔒 Hidden (Pre-Kickoff)</span>
                                   ) : (
                                     <>
                                       <span style={{ fontWeight: 700, fontSize: '0.85rem' }}>

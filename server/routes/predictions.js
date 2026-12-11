@@ -7,30 +7,92 @@ const Group = require('../models/Group');
 const { auth } = require('../middleware/auth');
 const { generateIntelligentDefaultPrediction } = require('../utils/autofillHelper');
 
-function getMatchweekDeadlines(matchweek) {
-  const kickoff1 = matchweek.matches && matchweek.matches[0] && matchweek.matches[0].kickoffTime 
-    ? new Date(matchweek.matches[0].kickoffTime) 
+function getMatchweekDeadline(matchweek) {
+  const kickoffTimes = (matchweek.matches || [])
+    .map(m => (m.kickoffTime ? new Date(m.kickoffTime) : null))
+    .filter(d => d && !isNaN(d.getTime()));
+
+  const earliestKickoff = kickoffTimes.length > 0
+    ? new Date(Math.min(...kickoffTimes.map(d => d.getTime())))
     : null;
   const adminDeadline = matchweek.deadline ? new Date(matchweek.deadline) : null;
 
-  let d1;
-  if (kickoff1 && adminDeadline) {
-    d1 = kickoff1 < adminDeadline ? kickoff1 : adminDeadline;
-  } else {
-    d1 = kickoff1 || adminDeadline || new Date();
+  if (earliestKickoff && adminDeadline) {
+    return earliestKickoff < adminDeadline ? earliestKickoff : adminDeadline;
   }
-
-  const kickoff4 = matchweek.matches && matchweek.matches[3] && matchweek.matches[3].kickoffTime 
-    ? new Date(matchweek.matches[3].kickoffTime) 
-    : d1;
-
-  const d2 = kickoff4 < d1 ? d1 : kickoff4;
-
-  return { d1, d2 };
+  return earliestKickoff || adminDeadline || new Date();
 }
 
-function isDeadlinePassed(deadline) {
-  return new Date() > new Date(deadline);
+function normalizeWildCategory(cat) {
+  return cat && cat !== '' ? cat : 'None';
+}
+
+function haveMatchPredictionValuesChanged(origPred, newPred) {
+  if (!origPred || !newPred) return true;
+  const origHome = Math.abs(Number(origPred.homeScore) || 0);
+  const origAway = Math.abs(Number(origPred.awayScore) || 0);
+  const newHome = Math.abs(Number(newPred.homeScore) || 0);
+  const newAway = Math.abs(Number(newPred.awayScore) || 0);
+  const origWildCat = normalizeWildCategory(origPred.wildPredictionCategory);
+  const newWildCat = normalizeWildCategory(newPred.wildPredictionCategory);
+  const origWildVal = origWildCat === 'None' ? 0 : Math.abs(Number(origPred.wildPredictionValue) || 0);
+  const newWildVal = newWildCat === 'None' ? 0 : Math.abs(Number(newPred.wildPredictionValue) || 0);
+
+  return (
+    origPred.result !== newPred.result ||
+    origHome !== newHome ||
+    origAway !== newAway ||
+    origPred.safeBet !== newPred.safeBet ||
+    origPred.firstGoal !== newPred.firstGoal ||
+    origPred.possession !== newPred.possession ||
+    origWildCat !== newWildCat ||
+    origWildVal !== newWildVal
+  );
+}
+
+function groupPowerUpsByTypeCategory(list = []) {
+  const counts = {};
+  const perMatch = {};
+  const seen = new Set();
+
+  for (const pu of list || []) {
+    const mIdStr = pu.matchId ? pu.matchId.toString() : '';
+    const type = pu.type || '';
+    const category = type === 'Bomb' ? (pu.category || '') : '';
+    const dedupKey = `${mIdStr}|${type}|${category}`;
+    if (seen.has(dedupKey)) {
+      return { duplicate: true };
+    }
+    seen.add(dedupKey);
+
+    const tcKey = `${type}|${category}`;
+    counts[tcKey] = (counts[tcKey] || 0) + 1;
+    if (!perMatch[mIdStr]) perMatch[mIdStr] = [];
+    perMatch[mIdStr].push(tcKey);
+  }
+
+  for (const mIdStr of Object.keys(perMatch)) {
+    perMatch[mIdStr].sort();
+  }
+
+  return { duplicate: false, counts, perMatch };
+}
+
+function calculatePowerUpCost(powerUpsList) {
+  let cost = 0;
+  if (!powerUpsList) return 0;
+  powerUpsList.forEach((pu) => {
+    if (pu.type === 'Double') cost += 5;
+    if (pu.type === 'Triple') cost += 10;
+    if (pu.type === 'Shield') cost += 15;
+    if (pu.type === 'Bomb') cost += 1;
+  });
+  return cost;
+}
+
+function calculatePenaltyForEditedCount(count) {
+  if (!count || count <= 0) return 0;
+  return 50 + (count - 1) * 25;
 }
 
 // @route   GET api/predictions/my/:matchweekId
@@ -55,7 +117,7 @@ router.get('/my/:matchweekId', auth, async (req, res) => {
       return res.status(403).json({ message: 'Access denied. You are not a member of this group.' });
     }
 
-    const { d1, d2 } = getMatchweekDeadlines(matchweek);
+    const d1 = getMatchweekDeadline(matchweek);
     const now = new Date();
 
     let prediction = await Prediction.findOne({
@@ -131,14 +193,9 @@ router.post('/submit/:matchweekId', auth, async (req, res) => {
       return res.status(403).json({ message: 'Access denied. You are not a member of this group.' });
     }
 
-    const { d1, d2 } = getMatchweekDeadlines(matchweek);
+    const d1 = getMatchweekDeadline(matchweek);
     const now = new Date();
-
-    if (now > d2) {
-      return res.status(400).json({ message: 'Deadline 2 has passed. Predictions are permanently locked for this matchweek.' });
-    }
-
-    const isSecondChanceWindow = now > d1 && now <= d2;
+    const isPostDeadline = now > d1;
 
     let predictionDoc = await Prediction.findOne({
       groupId,
@@ -146,52 +203,19 @@ router.post('/submit/:matchweekId', auth, async (req, res) => {
       matchweekId: req.params.matchweekId
     });
 
-    if (isSecondChanceWindow) {
-      if (!predictionDoc || !predictionDoc.isAutofilled) {
-        return res.status(400).json({ message: 'Deadline 1 has passed. Only players with default predictions can edit games 4 & 5 during the second chance deadline.' });
+    if (isPostDeadline && (!predictionDoc || !predictionDoc.isSubmitted)) {
+      const defaultData = await generateIntelligentDefaultPrediction(groupId, matchweek, req.user.id);
+      if (!predictionDoc) {
+        predictionDoc = new Prediction(defaultData);
+      } else {
+        predictionDoc.predictions = defaultData.predictions;
+        predictionDoc.captainMatchId = defaultData.captainMatchId;
+        predictionDoc.gamble = defaultData.gamble;
+        predictionDoc.marketPowerUps = defaultData.marketPowerUps;
+        predictionDoc.isSubmitted = true;
+        predictionDoc.isAutofilled = true;
       }
-
-      // Validate that matches 1, 2, and 3 (index 0, 1, 2) were NOT changed
-      for (let i = 0; i < Math.min(3, matchweek.matches.length); i++) {
-        const origPred = predictionDoc.predictions[i];
-        const newPred = predictions[i];
-        if (
-          !newPred ||
-          newPred.result !== origPred.result ||
-          newPred.homeScore !== origPred.homeScore ||
-          newPred.awayScore !== origPred.awayScore ||
-          newPred.safeBet !== origPred.safeBet ||
-          newPred.firstGoal !== origPred.firstGoal ||
-          newPred.possession !== origPred.possession
-        ) {
-          return res.status(400).json({ message: 'Games 1, 2, and 3 are locked. You can only edit Games 4 and 5 during the second chance deadline.' });
-        }
-      }
-
-      // Validate Captain: Must be match 4 or match 5
-      const allowedMatchIds = [
-        matchweek.matches[3] ? matchweek.matches[3]._id.toString() : null,
-        matchweek.matches[4] ? matchweek.matches[4]._id.toString() : null
-      ].filter(Boolean);
-
-      if (!captainMatchId || !allowedMatchIds.includes(captainMatchId.toString())) {
-        return res.status(400).json({ message: 'During Second Chance Deadline, Captain can only be selected for Game 4 or Game 5.' });
-      }
-
-      // Validate Gamble: Must target match 4 or match 5
-      if (gamble && gamble.active && gamble.matchId) {
-        if (!allowedMatchIds.includes(gamble.matchId.toString())) {
-          return res.status(400).json({ message: 'Gamble can only be applied to Game 4 or Game 5 during Second Chance Deadline.' });
-        }
-      }
-
-      // Validate PowerUps: Must target match 4 or match 5
-      if (marketPowerUps && marketPowerUps.length > 0) {
-        const invalidChip = marketPowerUps.find(pu => !allowedMatchIds.includes(pu.matchId.toString()));
-        if (invalidChip) {
-          return res.status(400).json({ message: 'Power-up chips can only be applied to Game 4 or Game 5 during Second Chance Deadline.' });
-        }
-      }
+      await predictionDoc.save();
     }
 
     if (!predictionDoc) {
@@ -202,19 +226,219 @@ router.post('/submit/:matchweekId', auth, async (req, res) => {
       });
     }
 
-    // Calculate net cost differences of powerups (refunding old, charging new)
-    const calculatePowerUpCost = (powerUpsList) => {
-      let cost = 0;
-      if (!powerUpsList) return 0;
-      powerUpsList.forEach((pu) => {
-        if (pu.type === 'Double') cost += 5;
-        if (pu.type === 'Triple') cost += 10;
-        if (pu.type === 'Shield') cost += 15;
-        if (pu.type === 'Bomb') cost += 1;
-      });
-      return cost;
-    };
+    if (isPostDeadline) {
+      if (!predictions || predictions.length !== matchweek.matches.length) {
+        return res.status(400).json({ message: `You must provide predictions for all ${matchweek.matches.length} matches.` });
+      }
 
+      const kickedOffMap = {};
+      for (const m of matchweek.matches) {
+        const mIdStr = m._id.toString();
+        const matchKickoff = m.kickoffTime ? new Date(m.kickoffTime) : d1;
+        kickedOffMap[mIdStr] = now >= matchKickoff;
+      }
+
+      const postDeadlineChangedMatchIds = new Set();
+
+      // 1. Captain: locked if current match kicked off; otherwise can shift to another upcoming match (marks both matches)
+      const origCapStr = predictionDoc.captainMatchId ? predictionDoc.captainMatchId.toString() : '';
+      const newCapStr = captainMatchId ? captainMatchId.toString() : '';
+      if (origCapStr !== newCapStr) {
+        if (!origCapStr || !newCapStr || !(newCapStr in kickedOffMap)) {
+          return res.status(400).json({ message: 'Invalid Captain match selection.' });
+        }
+        if (kickedOffMap[origCapStr]) {
+          return res.status(400).json({ message: 'Captain cannot be moved because its current match has already kicked off.' });
+        }
+        if (kickedOffMap[newCapStr]) {
+          return res.status(400).json({ message: 'Captain cannot be moved to a match that has already kicked off.' });
+        }
+        postDeadlineChangedMatchIds.add(origCapStr);
+        postDeadlineChangedMatchIds.add(newCapStr);
+      }
+
+      // 2. Gamble: cannot activate/deactivate or modify points; can shift match if current & target matches are upcoming (marks both)
+      const origGambleActive = Boolean(predictionDoc.gamble?.active);
+      const newGambleActive = Boolean(gamble?.active);
+      if (origGambleActive !== newGambleActive) {
+        return res.status(400).json({ message: 'Gamble cannot be activated or deactivated after the main deadline.' });
+      }
+      if (origGambleActive) {
+        const origGamblePts = Math.abs(Number(predictionDoc.gamble?.points) || 0);
+        const newGamblePts = Math.abs(Number(gamble?.points) || 0);
+        if (origGamblePts !== newGamblePts) {
+          return res.status(400).json({ message: 'Gamble points value cannot be modified after the main deadline.' });
+        }
+        const origGambleMatchStr = predictionDoc.gamble?.matchId ? predictionDoc.gamble.matchId.toString() : '';
+        const newGambleMatchStr = gamble?.matchId ? gamble.matchId.toString() : '';
+        if (origGambleMatchStr !== newGambleMatchStr) {
+          if (!newGambleMatchStr || !(newGambleMatchStr in kickedOffMap)) {
+            return res.status(400).json({ message: 'Invalid Gamble target match.' });
+          }
+          if (kickedOffMap[origGambleMatchStr]) {
+            return res.status(400).json({ message: 'Gamble cannot be moved because its current match has already kicked off.' });
+          }
+          if (kickedOffMap[newGambleMatchStr]) {
+            return res.status(400).json({ message: 'Gamble cannot be moved to a match that has already kicked off.' });
+          }
+          postDeadlineChangedMatchIds.add(origGambleMatchStr);
+          postDeadlineChangedMatchIds.add(newGambleMatchStr);
+        }
+      }
+
+      // 3. Power-Ups: activated power-ups cannot be deactivated (counts cannot decrease),
+      // can be shifted between upcoming matches or newly activated on upcoming matches (charging BP)
+      const origPUGroups = groupPowerUpsByTypeCategory(predictionDoc.marketPowerUps);
+      const newPUGroups = groupPowerUpsByTypeCategory(marketPowerUps);
+      if (newPUGroups.duplicate) {
+        return res.status(400).json({ message: 'Duplicate power-up on the same match is not allowed.' });
+      }
+      for (const tcKey of Object.keys(origPUGroups.counts || {})) {
+        if ((newPUGroups.counts[tcKey] || 0) < origPUGroups.counts[tcKey]) {
+          return res.status(400).json({
+            message: 'Activated Power-Ups cannot be deactivated after the main deadline. You may shift them to another upcoming match or activate new ones.'
+          });
+        }
+      }
+      for (const m of matchweek.matches) {
+        const mIdStr = m._id.toString();
+        const origList = origPUGroups.perMatch[mIdStr] || [];
+        const newList = newPUGroups.perMatch[mIdStr] || [];
+        if (JSON.stringify(origList) !== JSON.stringify(newList)) {
+          if (kickedOffMap[mIdStr]) {
+            return res.status(400).json({
+              message: `Power-Ups on ${m.homeTeam} vs ${m.awayTeam} are locked because that match has already kicked off.`
+            });
+          }
+          postDeadlineChangedMatchIds.add(mIdStr);
+        }
+      }
+
+      const oldCost = calculatePowerUpCost(predictionDoc.marketPowerUps);
+      const newCost = calculatePowerUpCost(marketPowerUps);
+      const netCost = newCost - oldCost;
+      let postDeadlineStanding = null;
+      if (netCost > 0) {
+        postDeadlineStanding = await GroupStanding.findOne({ groupId, userId: req.user.id });
+        if (!postDeadlineStanding) {
+          return res.status(400).json({ message: 'Group standing not found for this user.' });
+        }
+        if (postDeadlineStanding.battlePoints < netCost) {
+          return res.status(400).json({
+            message: `Insufficient Battle Points. Net cost: ${netCost} BP, Available: ${postDeadlineStanding.battlePoints} BP.`
+          });
+        }
+      }
+
+      // Validate wild prediction category counts: max 2 matches per wild category
+      const catCounts = {};
+      for (const p of predictions) {
+        const cat = normalizeWildCategory(p.wildPredictionCategory);
+        if (cat !== 'None') {
+          catCounts[cat] = (catCounts[cat] || 0) + 1;
+          if (catCounts[cat] > 2) {
+            return res.status(400).json({ message: `You can select "${cat}" as the wild category for a maximum of 2 matches per matchweek.` });
+          }
+        }
+      }
+
+      // 4. Per-match prediction value changes
+      const updatedPredictions = [];
+
+      for (let i = 0; i < matchweek.matches.length; i++) {
+        const match = matchweek.matches[i];
+        const mIdStr = match._id.toString();
+        const origPred = predictionDoc.predictions.find(p => p.matchId && p.matchId.toString() === mIdStr) || predictionDoc.predictions[i];
+        const newPred = predictions.find(p => p.matchId && p.matchId.toString() === mIdStr) || predictions[i];
+
+        if (!newPred) {
+          return res.status(400).json({ message: `Missing prediction data for match ${match.homeTeam} vs ${match.awayTeam}.` });
+        }
+
+        const valChanged = haveMatchPredictionValuesChanged(origPred, newPred);
+        if (valChanged && kickedOffMap[mIdStr]) {
+          return res.status(400).json({
+            message: `Match #${i + 1} (${match.homeTeam} vs ${match.awayTeam}) has already kicked off and is permanently locked.`
+          });
+        }
+
+        if (valChanged) {
+          postDeadlineChangedMatchIds.add(mIdStr);
+        }
+
+        const isEdited = Boolean(origPred?.isPostDeadlineEdited) || postDeadlineChangedMatchIds.has(mIdStr);
+        const sanitizedWildCat = normalizeWildCategory(newPred.wildPredictionCategory);
+
+        updatedPredictions.push({
+          matchId: match._id,
+          result: newPred.result,
+          homeScore: Math.abs(Number(newPred.homeScore) || 0),
+          awayScore: Math.abs(Number(newPred.awayScore) || 0),
+          safeBet: newPred.safeBet,
+          firstGoal: newPred.firstGoal,
+          possession: newPred.possession,
+          wildPredictionCategory: sanitizedWildCat,
+          wildPredictionValue: sanitizedWildCat === 'None' ? 0 : Math.abs(Number(newPred.wildPredictionValue) || 0),
+          isAutofilled: valChanged ? false : Boolean(origPred?.isAutofilled),
+          isPostDeadlineEdited: isEdited,
+          postDeadlinePenalty: Number(origPred?.postDeadlinePenalty) || 0
+        });
+      }
+
+      if (postDeadlineChangedMatchIds.size === 0) {
+        return res.json({ message: 'No prediction changes detected.', prediction: predictionDoc });
+      }
+
+      const editedCount = updatedPredictions.filter(p => p.isPostDeadlineEdited).length;
+      const totalPenalty = calculatePenaltyForEditedCount(editedCount);
+
+      // Reconcile per-match penalties cleanly so their sum always equals totalPenalty (-50 for 1st, -25 per additional)
+      let firstAssigned = updatedPredictions.some(p => p.isPostDeadlineEdited && p.postDeadlinePenalty >= 50);
+      for (const up of updatedPredictions) {
+        if (!up.isPostDeadlineEdited) {
+          up.postDeadlinePenalty = 0;
+        } else if (up.postDeadlinePenalty >= 50) {
+          up.postDeadlinePenalty = 50;
+        } else if (!firstAssigned) {
+          up.postDeadlinePenalty = 50;
+          firstAssigned = true;
+        } else {
+          up.postDeadlinePenalty = 25;
+        }
+      }
+
+      predictionDoc.predictions = updatedPredictions;
+      predictionDoc.captainMatchId = newCapStr || predictionDoc.captainMatchId;
+      if (origGambleActive) {
+        predictionDoc.gamble = {
+          active: true,
+          points: Math.abs(Number(predictionDoc.gamble.points) || 0),
+          matchId: gamble.matchId
+        };
+      }
+      predictionDoc.marketPowerUps = (marketPowerUps || []).map(pu => ({
+        matchId: pu.matchId,
+        type: pu.type,
+        category: pu.type === 'Bomb' ? (pu.category || null) : null
+      }));
+      predictionDoc.isSubmitted = true;
+      predictionDoc.isAutofilled = updatedPredictions.some(p => p.isAutofilled);
+      predictionDoc.postDeadlineEditedCount = editedCount;
+      predictionDoc.postDeadlinePenaltyTotal = totalPenalty;
+
+      if (postDeadlineStanding && netCost > 0) {
+        postDeadlineStanding.battlePoints -= netCost;
+        await postDeadlineStanding.save();
+      }
+
+      await predictionDoc.save();
+      return res.json({
+        message: `Post-deadline changes saved! (${editedCount} match${editedCount > 1 ? 'es' : ''} modified: -${totalPenalty} pts penalty applied)`,
+        prediction: predictionDoc
+      });
+    }
+
+    // Calculate net cost differences of powerups (refunding old, charging new)
     const oldCost = calculatePowerUpCost(predictionDoc.marketPowerUps);
     const newCost = calculatePowerUpCost(marketPowerUps);
     const netCost = newCost - oldCost;
@@ -284,27 +508,16 @@ router.post('/submit/:matchweekId', auth, async (req, res) => {
       }
     }
 
-    // Sanitize numeric fields & set per-match isAutofilled status
-    const sanitizedPredictions = predictions.map((p, idx) => {
-      let matchAutofilled = false;
-      if (isSecondChanceWindow) {
-        if (idx < 3) {
-          matchAutofilled = true; // Games 1-3 are ALWAYS autofilled if user missed 1st deadline
-        } else {
-          matchAutofilled = false; // Games 4 & 5 submitted by user during 2nd chance deadline
-        }
-      } else {
-        matchAutofilled = false; // Submitted by user before 1st deadline
-      }
-
-      return {
-        ...p,
-        homeScore: Math.abs(Number(p.homeScore) || 0),
-        awayScore: Math.abs(Number(p.awayScore) || 0),
-        wildPredictionValue: Math.abs(Number(p.wildPredictionValue) || 0),
-        isAutofilled: matchAutofilled
-      };
-    });
+    // Sanitize numeric fields & set per-match isAutofilled status (before Main Deadline)
+    const sanitizedPredictions = predictions.map((p) => ({
+      ...p,
+      homeScore: Math.abs(Number(p.homeScore) || 0),
+      awayScore: Math.abs(Number(p.awayScore) || 0),
+      wildPredictionValue: Math.abs(Number(p.wildPredictionValue) || 0),
+      isAutofilled: false,
+      isPostDeadlineEdited: false,
+      postDeadlinePenalty: 0
+    }));
 
     let sanitizedGamble = gamble;
     if (sanitizedGamble && sanitizedGamble.active) {
@@ -318,6 +531,8 @@ router.post('/submit/:matchweekId', auth, async (req, res) => {
     predictionDoc.marketPowerUps = marketPowerUps || [];
     predictionDoc.isSubmitted = true;
     predictionDoc.isAutofilled = sanitizedPredictions.some(p => p.isAutofilled);
+    predictionDoc.postDeadlineEditedCount = 0;
+    predictionDoc.postDeadlinePenaltyTotal = 0;
 
     // Deduct net Battle Points cost
     standing.battlePoints -= netCost;
@@ -355,10 +570,9 @@ router.get('/matchweek/:matchweekId', auth, async (req, res) => {
 
     const { syncSingleMatchweek } = require('../utils/autoResultFetcher');
 
-    const { d1, d2 } = getMatchweekDeadlines(matchweek);
+    const d1 = getMatchweekDeadline(matchweek);
     const now = new Date();
     const deadlinePassed = now > d1;
-    const secondDeadlinePassed = now > d2;
 
     // Sync active matchweek results on load/refresh after deadline 1 (awaited with safety timeout for serverless)
     if (deadlinePassed && matchweek.status === 'active') {
@@ -435,7 +649,7 @@ router.get('/matchweek/:matchweekId', auth, async (req, res) => {
           marketPowerUps: []
         };
       });
-      return res.json({ deadlinePassed: false, secondDeadlinePassed: false, predictions: safePredictions });
+      return res.json({ deadlinePassed: false, lockedMatchIds: (matchweek.matches || []).map(m => m._id.toString()), predictions: safePredictions });
     }
 
     // Helper to test single match default prediction pattern
@@ -447,7 +661,7 @@ router.get('/matchweek/:matchweekId', auth, async (req, res) => {
       return isDefaultScore && isDefaultSafe && isDefaultWild;
     };
 
-    // Helper to test if prediction doc was autofilled due to missing Deadline 1
+    // Helper to test if prediction doc was autofilled due to missing Main Deadline
     const isDocAutofilledPattern = (predDoc) => {
       if (!predDoc) return false;
       if (predDoc.isAutofilled) return true;
@@ -487,38 +701,27 @@ router.get('/matchweek/:matchweekId', auth, async (req, res) => {
       });
     };
 
-    // Matchweek Deadline 1 passed.
-    // Check requesting user's prediction submission status
-    const requestingUserPred = predictions.find(p => {
-      const pUserId = p.userId?._id ? p.userId._id.toString() : p.userId?.toString();
-      return pUserId === req.user.id;
-    });
-
-    const isRequestingUserAutofilled = isDocAutofilledPattern(requestingUserPred);
-    const isRequestingUserSubmittedBeforeD1 = requestingUserPred && requestingUserPred.isSubmitted && !isRequestingUserAutofilled;
-
     const formattedAllPredictions = formatPredictionsList(predictions);
 
-    // If requesting user submitted before Deadline 1 OR Deadline 2 has passed, reveal all 5 match predictions for all users
-    if (isRequestingUserSubmittedBeforeD1 || secondDeadlinePassed) {
-      return res.json({ deadlinePassed: true, secondDeadlinePassed, predictions: formattedAllPredictions, matchweek });
-    }
+    // Every match is masked for other players until its individual kickoff time passes
+    const lockedMatchIds = (matchweek.matches || [])
+      .filter(m => !m.kickoffTime || now < new Date(m.kickoffTime))
+      .map(m => m._id.toString());
 
-    // For autofilled users before Deadline 2 passes: hide predictions for Matches 4 & 5 of other users
-    const lastTwoMatchIds = matchweek.matches && matchweek.matches.length >= 5 
-      ? matchweek.matches.slice(3).map(m => m._id.toString())
-      : [];
+    if (lockedMatchIds.length === 0) {
+      return res.json({ deadlinePassed: true, lockedMatchIds: [], predictions: formattedAllPredictions, matchweek });
+    }
 
     const processedPredictions = formattedAllPredictions.map((p) => {
       const pUserIdStr = p.userId?._id ? p.userId._id.toString() : p.userId?.toString();
-      // Keep requesting user's own predictions intact so they can view/edit their own Games 4 & 5
+      // Keep requesting user's own predictions visible to themselves
       if (pUserIdStr === req.user.id) {
         return p;
       }
 
       const sanitizedPredictions = (p.predictions || []).map((singleP) => {
         const mIdStr = singleP.matchId ? singleP.matchId.toString() : '';
-        if (lastTwoMatchIds.includes(mIdStr)) {
+        if (lockedMatchIds.includes(mIdStr)) {
           return {
             ...singleP,
             result: 'Locked',
@@ -536,17 +739,17 @@ router.get('/matchweek/:matchweekId', auth, async (req, res) => {
       });
 
       let sanitizedCaptainId = p.captainMatchId;
-      if (sanitizedCaptainId && lastTwoMatchIds.includes(sanitizedCaptainId.toString())) {
+      if (sanitizedCaptainId && lockedMatchIds.includes(sanitizedCaptainId.toString())) {
         sanitizedCaptainId = null;
       }
 
       let sanitizedGamble = p.gamble;
-      if (sanitizedGamble && sanitizedGamble.matchId && lastTwoMatchIds.includes(sanitizedGamble.matchId.toString())) {
+      if (sanitizedGamble && sanitizedGamble.matchId && lockedMatchIds.includes(sanitizedGamble.matchId.toString())) {
         sanitizedGamble = { active: false, points: 0, matchId: null };
       }
 
       const sanitizedPowerUps = (p.marketPowerUps || []).filter(
-        pu => !pu.matchId || !lastTwoMatchIds.includes(pu.matchId.toString())
+        pu => !pu.matchId || !lockedMatchIds.includes(pu.matchId.toString())
       );
 
       return {
@@ -558,7 +761,7 @@ router.get('/matchweek/:matchweekId', auth, async (req, res) => {
       };
     });
 
-    res.json({ deadlinePassed: true, secondDeadlinePassed, predictions: processedPredictions, matchweek });
+    res.json({ deadlinePassed: true, lockedMatchIds, predictions: processedPredictions, matchweek });
   } catch (error) {
     res.status(500).json({ message: 'Server error retrieving predictions.', error: error.message });
   }

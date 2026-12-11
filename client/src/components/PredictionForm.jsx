@@ -2,16 +2,65 @@ import React, { useEffect, useState } from 'react';
 import api from '../api';
 import { Calendar, Lock, Unlock, AlertCircle, UserCheck, RotateCcw, Info, BookOpen } from 'lucide-react';
 
+function normalizeWildCat(cat) {
+  return cat && cat !== '' ? cat : 'None';
+}
+
+function haveMatchValuesChanged(origPred, currPred) {
+  if (!origPred || !currPred) return false;
+  const origHome = Math.abs(Number(origPred.homeScore) || 0);
+  const origAway = Math.abs(Number(origPred.awayScore) || 0);
+  const currHome = Math.abs(Number(currPred.homeScore) || 0);
+  const currAway = Math.abs(Number(currPred.awayScore) || 0);
+  const origWildCat = normalizeWildCat(origPred.wildPredictionCategory);
+  const currWildCat = normalizeWildCat(currPred.wildPredictionCategory);
+  const origWildVal = origWildCat === 'None' ? 0 : Math.abs(Number(origPred.wildPredictionValue) || 0);
+  const currWildVal = currWildCat === 'None' ? 0 : Math.abs(Number(currPred.wildPredictionValue) || 0);
+
+  return (
+    origPred.result !== currPred.result ||
+    origHome !== currHome ||
+    origAway !== currAway ||
+    origPred.safeBet !== currPred.safeBet ||
+    origPred.firstGoal !== currPred.firstGoal ||
+    origPred.possession !== currPred.possession ||
+    origWildCat !== currWildCat ||
+    origWildVal !== currWildVal
+  );
+}
+
+function calculatePenaltyForEditedCount(count) {
+  if (!count || count <= 0) return 0;
+  return 50 + (count - 1) * 25;
+}
+
+function getMainDeadlineDate(matchweek) {
+  if (!matchweek) return new Date();
+  const kickoffTimes = (matchweek.matches || [])
+    .map(m => (m.kickoffTime ? new Date(m.kickoffTime) : null))
+    .filter(d => d && !isNaN(d.getTime()));
+
+  const earliestKickoff = kickoffTimes.length > 0
+    ? new Date(Math.min(...kickoffTimes.map(d => d.getTime())))
+    : null;
+  const adminDeadline = matchweek.deadline ? new Date(matchweek.deadline) : null;
+
+  if (earliestKickoff && adminDeadline) {
+    return earliestKickoff < adminDeadline ? earliestKickoff : adminDeadline;
+  }
+  return earliestKickoff || adminDeadline || new Date();
+}
+
 function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
   const [matchweek, setMatchweek] = useState(null);
   const [prediction, setPrediction] = useState(null);
+  const [savedPrediction, setSavedPrediction] = useState(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [deadline1Passed, setDeadline1Passed] = useState(false);
-  const [deadline2Passed, setDeadline2Passed] = useState(false);
-  const [deadlinePassed, setDeadlinePassed] = useState(false);
+  const [allMatchesKickedOff, setAllMatchesKickedOff] = useState(false);
   const [showRulesModal, setShowRulesModal] = useState(false);
   const [userStandingState, setUserStandingState] = useState(standing || null);
   const [openBombDropdownMatchId, setOpenBombDropdownMatchId] = useState(null);
@@ -36,47 +85,35 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
     if (!matchweek) return;
 
     const checkDeadlines = () => {
-      const d1Time = matchweek.matches && matchweek.matches[0] && matchweek.matches[0].kickoffTime
-        ? new Date(matchweek.matches[0].kickoffTime)
-        : new Date(matchweek.deadline);
-
-      const d2Time = matchweek.matches && matchweek.matches[3] && matchweek.matches[3].kickoffTime
-        ? new Date(matchweek.matches[3].kickoffTime)
-        : d1Time;
-
+      const d1Time = getMainDeadlineDate(matchweek);
       const now = new Date();
       const d1Passed = now > d1Time;
-      const d2Passed = now > d2Time;
+      const allKicked = Boolean(
+        matchweek.matches &&
+        matchweek.matches.length > 0 &&
+        matchweek.matches.every(m => m.kickoffTime && now >= new Date(m.kickoffTime))
+      );
 
       setDeadline1Passed(d1Passed);
-      setDeadline2Passed(d2Passed);
-      setDeadlinePassed(d1Passed);
+      setAllMatchesKickedOff(allKicked);
 
-      if (d2Passed) {
-        setCountdown('LOCKED (Deadline 2 Passed)');
+      if (allKicked) {
+        setCountdown('LOCKED (All Matches Kicked Off)');
       } else if (d1Passed) {
-        if (!prediction?.isAutofilled) {
-          setCountdown('LOCKED (Deadline Passed)');
-        } else {
-          const diff = d2Time - now;
-          const hrs = Math.floor(diff / (1000 * 60 * 60));
-          const mins = Math.floor((diff / (1000 * 60)) % 60);
-          const secs = Math.floor((diff / 1000) % 60);
-          setCountdown(`2nd Deadline (Games 4 & 5): ${hrs}h ${mins}m ${secs}s remaining`);
-        }
+        setCountdown('Main Deadline Passed — Penalty Edits Open Before Kickoff');
       } else {
         const diff = d1Time - now;
         const hrs = Math.floor(diff / (1000 * 60 * 60));
         const mins = Math.floor((diff / (1000 * 60)) % 60);
         const secs = Math.floor((diff / 1000) % 60);
-        setCountdown(`Main Deadline (Game 1 Kickoff): ${hrs}h ${mins}m ${secs}s remaining`);
+        setCountdown(`Main Deadline (1st Kickoff): ${hrs}h ${mins}m ${secs}s remaining`);
       }
     };
 
     checkDeadlines();
     const interval = setInterval(checkDeadlines, 1000);
     return () => clearInterval(interval);
-  }, [matchweek, prediction]);
+  }, [matchweek]);
 
   const fetchActiveData = async () => {
     try {
@@ -89,6 +126,7 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
       if (mw) {
         const pred = await api.getMyPredictions(mw._id, groupId);
         setPrediction(pred);
+        setSavedPrediction(JSON.parse(JSON.stringify(pred)));
       }
 
       // Fetch standings to count group players & extract current user standing
@@ -125,22 +163,101 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
     return cost;
   };
 
-  const isSecondChanceActive = deadline1Passed && !deadline2Passed && prediction?.isAutofilled;
-  const isFullyLocked = deadline2Passed || (deadline1Passed && !prediction?.isAutofilled);
+  const isFullyLocked = allMatchesKickedOff;
   const isLocked = isFullyLocked;
 
   const checkIfMatchLocked = (matchId) => {
-    if (isFullyLocked) return true;
-    if (isSecondChanceActive) {
-      const matchIndex = matchweek?.matches?.findIndex(
-        (m) => m._id.toString() === matchId.toString()
-      );
-      if (matchIndex >= 0 && matchIndex < 3) {
-        return true;
-      }
-    }
-    return false;
+    if (!matchweek || !matchweek.matches || !matchId) return true;
+    if (!deadline1Passed) return false;
+    const match = matchweek.matches.find(m => m._id.toString() === matchId.toString());
+    if (!match || !match.kickoffTime) return true;
+    return new Date() >= new Date(match.kickoffTime);
   };
+
+  const savedCaptainIdStr = savedPrediction?.captainMatchId ? savedPrediction.captainMatchId.toString() : '';
+  const isCaptainLockedPostDeadline = deadline1Passed && (!savedCaptainIdStr || checkIfMatchLocked(savedCaptainIdStr));
+
+  const isGambleActiveInSaved = Boolean(savedPrediction?.gamble?.active);
+  const savedGambleMatchIdStr = savedPrediction?.gamble?.matchId ? savedPrediction.gamble.matchId.toString() : '';
+  const isGambleLockedPostDeadline = deadline1Passed && (!isGambleActiveInSaved || !savedGambleMatchIdStr || checkIfMatchLocked(savedGambleMatchIdStr));
+
+  const getMatchPowerUpKeys = (puList, matchIdStr) => {
+    return (puList || [])
+      .filter(pu => pu.matchId && pu.matchId.toString() === matchIdStr)
+      .map(pu => `${pu.type}|${pu.type === 'Bomb' ? (pu.category || '') : ''}`)
+      .sort();
+  };
+
+  const getMovablePowerUps = (type = null, category = null, excludeMatchId = null) => {
+    if (!prediction?.marketPowerUps) return [];
+    return prediction.marketPowerUps.filter((pu) => {
+      const mIdStr = pu.matchId ? pu.matchId.toString() : '';
+      if (!mIdStr || checkIfMatchLocked(mIdStr)) return false;
+      if (excludeMatchId && mIdStr === excludeMatchId.toString()) return false;
+      if (type && pu.type !== type) return false;
+      if (type === 'Bomb' && category !== null && (pu.category || '') !== category) return false;
+      return true;
+    });
+  };
+
+  // Compute post-deadline edit tracking against last saved predictions (including Captain, Gamble, Power-Up shifts)
+  const postDeadlineSummary = (() => {
+    if (!deadline1Passed || !prediction?.predictions || !savedPrediction?.predictions || !matchweek?.matches) {
+      return {
+        alreadyEditedCount: 0,
+        newlyChangedMatchIds: new Set(),
+        projectedEditedCount: 0,
+        existingPenalty: 0,
+        projectedPenalty: 0
+      };
+    }
+
+    const newlyChangedMatchIds = new Set();
+
+    // 1. Captain shift
+    const currCapStr = prediction.captainMatchId ? prediction.captainMatchId.toString() : '';
+    if (savedCaptainIdStr && currCapStr && savedCaptainIdStr !== currCapStr) {
+      newlyChangedMatchIds.add(savedCaptainIdStr);
+      newlyChangedMatchIds.add(currCapStr);
+    }
+
+    // 2. Gamble shift
+    const currGambleMatchStr = prediction.gamble?.active && prediction.gamble?.matchId ? prediction.gamble.matchId.toString() : '';
+    if (isGambleActiveInSaved && savedGambleMatchIdStr && currGambleMatchStr && savedGambleMatchIdStr !== currGambleMatchStr) {
+      newlyChangedMatchIds.add(savedGambleMatchIdStr);
+      newlyChangedMatchIds.add(currGambleMatchStr);
+    }
+
+    // 3. Power-Up shifts & 4. Prediction value changes per match
+    let alreadyEditedCount = 0;
+    let projectedEditedCount = 0;
+
+    prediction.predictions.forEach((currPred, idx) => {
+      const mIdStr = currPred.matchId ? currPred.matchId.toString() : '';
+      const origPred = savedPrediction.predictions.find(p => p.matchId && p.matchId.toString() === mIdStr) || savedPrediction.predictions[idx];
+      const wasEdited = Boolean(origPred?.isPostDeadlineEdited);
+      const valuesChanged = haveMatchValuesChanged(origPred, currPred);
+      const origPUs = getMatchPowerUpKeys(savedPrediction.marketPowerUps, mIdStr);
+      const currPUs = getMatchPowerUpKeys(prediction.marketPowerUps, mIdStr);
+      const powerUpsChanged = JSON.stringify(origPUs) !== JSON.stringify(currPUs);
+
+      if (valuesChanged || powerUpsChanged) {
+        newlyChangedMatchIds.add(mIdStr);
+      }
+      if (wasEdited) alreadyEditedCount++;
+      if (wasEdited || valuesChanged || powerUpsChanged || newlyChangedMatchIds.has(mIdStr)) {
+        projectedEditedCount++;
+      }
+    });
+
+    return {
+      alreadyEditedCount,
+      newlyChangedMatchIds,
+      projectedEditedCount,
+      existingPenalty: calculatePenaltyForEditedCount(alreadyEditedCount),
+      projectedPenalty: calculatePenaltyForEditedCount(projectedEditedCount)
+    };
+  })();
 
   const handleResetPredictions = () => {
     if (deadline1Passed || isFullyLocked || !matchweek) return;
@@ -213,10 +330,42 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
     return maxG;
   };
 
+  const shiftPowerUpToMatch = (fromMatchIdStr, type, category, toMatchIdStr) => {
+    if (!deadline1Passed || !fromMatchIdStr || !toMatchIdStr || fromMatchIdStr === toMatchIdStr) return;
+    if (checkIfMatchLocked(fromMatchIdStr) || checkIfMatchLocked(toMatchIdStr)) return;
+
+    const currentPUs = [...(prediction.marketPowerUps || [])];
+    const alreadyOnTarget = currentPUs.some(pu =>
+      pu.matchId?.toString() === toMatchIdStr &&
+      pu.type === type &&
+      (type !== 'Bomb' || (pu.category || '') === (category || ''))
+    );
+    if (alreadyOnTarget) {
+      alert(`Target match already has "${type}${type === 'Bomb' ? ` (${category})` : ''}".`);
+      return;
+    }
+
+    const idx = currentPUs.findIndex(pu =>
+      pu.matchId?.toString() === fromMatchIdStr &&
+      pu.type === type &&
+      (type !== 'Bomb' || (pu.category || '') === (category || ''))
+    );
+    if (idx === -1) return;
+
+    currentPUs[idx] = { ...currentPUs[idx], matchId: toMatchIdStr };
+    setPrediction({ ...prediction, marketPowerUps: currentPUs });
+  };
+
+  const countPowerUpsOfTypeCat = (puList, type, category = null) => {
+    return (puList || []).filter(
+      pu => pu.type === type && (type !== 'Bomb' || (pu.category || '') === (category || ''))
+    ).length;
+  };
+
   const togglePowerUp = (matchId, type) => {
     if (checkIfMatchLocked(matchId)) return;
 
-    let currentPUs = [...prediction.marketPowerUps];
+    let currentPUs = [...(prediction.marketPowerUps || [])];
     const matchIdStr = matchId.toString();
 
     const existingIndex = currentPUs.findIndex(
@@ -224,16 +373,29 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
     );
 
     if (existingIndex >= 0) {
+      if (deadline1Passed) {
+        const savedCount = countPowerUpsOfTypeCat(savedPrediction?.marketPowerUps, type);
+        const currCount = countPowerUpsOfTypeCat(currentPUs, type);
+        if (currCount - 1 < savedCount) {
+          alert(`Already activated "${type}" cannot be deactivated after the Main Deadline. Use the "Shift Movable Power-Ups" selector above to move it to another upcoming match.`);
+          return;
+        }
+      }
       currentPUs.splice(existingIndex, 1);
     } else {
       const newPUs = [...currentPUs, { matchId: matchIdStr, type }];
-      const totalCost = calculatePowerUpCost(newPUs);
+      const savedCost = deadline1Passed ? calculatePowerUpCost(savedPrediction?.marketPowerUps || []) : 0;
+      const newCost = calculatePowerUpCost(newPUs);
+      const netRequiredBP = newCost - savedCost;
       const effectiveStanding = userStandingState || standing;
       const userBP = effectiveStanding?.battlePoints || 0;
 
-      if (totalCost > userBP) {
+      if (netRequiredBP > userBP) {
         const chipCost = type === 'Double' ? 5 : (type === 'Triple' ? 10 : 15);
-        alert(`Insufficient Battle Points!\n\nSelecting "${type}" requires ${chipCost} BP (Total power-up cost: ${totalCost} BP), but you only have ${userBP} Battle Points available.\n\nThis selection has been reset.`);
+        const shiftHint = deadline1Passed && getMovablePowerUps(type, null, matchIdStr).length > 0
+          ? '\n\nTip: You can shift your existing active one from another upcoming match at 0 BP cost using the Shift selector above.'
+          : '';
+        alert(`Insufficient Battle Points!\n\nActivating a new "${type}" requires ${chipCost} BP (Net cost: ${netRequiredBP} BP), but you only have ${userBP} Battle Points available.${shiftHint}`);
         return;
       }
       currentPUs = newPUs;
@@ -253,17 +415,30 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
     );
 
     if (existingIndex >= 0) {
+      if (deadline1Passed) {
+        const savedCount = countPowerUpsOfTypeCat(savedPrediction?.marketPowerUps, 'Bomb', category);
+        const currCount = countPowerUpsOfTypeCat(currentPUs, 'Bomb', category);
+        if (currCount - 1 < savedCount) {
+          alert(`Already activated Bomb (${category}) cannot be deactivated after the Main Deadline. Use the "Shift Movable Power-Ups" selector above to move it to another upcoming match.`);
+          return;
+        }
+      }
       currentPUs.splice(existingIndex, 1);
     } else {
       const newPUs = [...currentPUs, { matchId: matchIdStr, type: 'Bomb', category }];
-      const totalCost = calculatePowerUpCost(newPUs);
+      const savedCost = deadline1Passed ? calculatePowerUpCost(savedPrediction?.marketPowerUps || []) : 0;
+      const newCost = calculatePowerUpCost(newPUs);
+      const netRequiredBP = newCost - savedCost;
       const effectiveStanding = userStandingState || standing;
       const userBP = (effectiveStanding && effectiveStanding.battlePoints !== undefined && effectiveStanding.battlePoints !== null)
         ? effectiveStanding.battlePoints
         : 0;
 
-      if (totalCost > userBP) {
-        alert(`Insufficient Battle Points!\n\nSelecting Bomb for "${category}" requires 1 BP (Total power-up cost: ${totalCost} BP), but you only have ${userBP} Battle Points available.\n\nThis selection has been reset.`);
+      if (netRequiredBP > userBP) {
+        const shiftHint = deadline1Passed && getMovablePowerUps('Bomb', category, matchIdStr).length > 0
+          ? `\n\nTip: You can shift your existing Bomb (${category}) from another upcoming match at 0 BP cost using the Shift selector above.`
+          : '';
+        alert(`Insufficient Battle Points!\n\nActivating a new Bomb for "${category}" requires 1 BP (Net cost: ${netRequiredBP} BP), but you only have ${userBP} Battle Points available.${shiftHint}`);
         return;
       }
       currentPUs = newPUs;
@@ -277,6 +452,23 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
 
     const matchIdStr = matchId.toString();
     const isCurrentGamble = prediction.gamble?.active && prediction.gamble?.matchId?.toString() === matchIdStr;
+
+    if (deadline1Passed) {
+      if (isGambleLockedPostDeadline) return;
+      if (isCurrentGamble) {
+        alert('Gamble cannot be deactivated after the Main Deadline. Click Gamble on another upcoming match to shift it there.');
+        return;
+      }
+      setPrediction({
+        ...prediction,
+        gamble: {
+          active: true,
+          points: savedPrediction?.gamble?.points || prediction.gamble?.points || 0,
+          matchId: matchIdStr
+        }
+      });
+      return;
+    }
 
     if (isCurrentGamble) {
       // Toggle off
@@ -304,7 +496,7 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
   };
 
   const handleGamblePointsInputChange = (e) => {
-    if (isFullyLocked) return;
+    if (deadline1Passed || isFullyLocked) return;
     if (prediction?.gamble?.matchId && checkIfMatchLocked(prediction.gamble.matchId)) return;
     const raw = e.target.value;
     if (raw === '' || raw === null || raw === undefined) {
@@ -354,6 +546,18 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
   const handleSubmitPredictions = async () => {
     if (isFullyLocked) return;
 
+    if (deadline1Passed) {
+      if (postDeadlineSummary.newlyChangedMatchIds.size === 0) {
+        setError('No changes detected for any upcoming match.');
+        return;
+      }
+      const additionalPenalty = postDeadlineSummary.projectedPenalty - postDeadlineSummary.existingPenalty;
+      const confirmMsg = `Main Deadline has passed.\n\nYou are changing ${postDeadlineSummary.newlyChangedMatchIds.size} upcoming match(es), bringing your total post-deadline edited matches to ${postDeadlineSummary.projectedEditedCount}.\n\nTotal Penalty: -${postDeadlineSummary.projectedPenalty} pts${additionalPenalty > 0 ? ` (+${additionalPenalty} pts additional deduction)` : ''}, applied AFTER multipliers.\n\nProceed with saving these changes?`;
+      if (!window.confirm(confirmMsg)) {
+        return;
+      }
+    }
+
     // Validate Wild Category max-2 limit
     const catCounts = {};
     for (const p of prediction.predictions) {
@@ -398,10 +602,11 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
         marketPowerUps: prediction.marketPowerUps
       });
       setPrediction(res.prediction);
+      setSavedPrediction(JSON.parse(JSON.stringify(res.prediction)));
 
-      const successMessage = wasAlreadySubmitted
+      const successMessage = res.message || (wasAlreadySubmitted
         ? 'Predictions updated successfully!'
-        : 'Predictions submitted successfully!';
+        : 'Predictions submitted successfully!');
 
       setSuccessMsg(successMessage);
 
@@ -476,7 +681,7 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
             Matchweek <span className="text-gradient">#{matchweek.matchweekNumber}</span> Predictions
           </h2>
           <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-            Kickoff Game 1: {new Date(matchweek.matches[0]?.kickoffTime || matchweek.deadline).toLocaleString()} | Kickoff Game 4: {new Date(matchweek.matches[3]?.kickoffTime || matchweek.deadline).toLocaleString()}
+            Main Deadline (1st Kickoff): {getMainDeadlineDate(matchweek).toLocaleString()}
           </p>
         </div>
 
@@ -697,27 +902,41 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
                   <div style={{ color: '#f59e0b', fontWeight: 600 }}>BasePoints = CategoryPoints + ConsistencyBonus (+50 if ≥4 categories score &gt; 0) + GamblePoints</div>
 
                   <div style={{ marginTop: '0.5rem', color: '#94a3b8', fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Step 3: Apply Match & Super Bonus Multipliers</div>
-                  <div style={{ color: '#10b981', fontWeight: 700 }}>MatchTotal = Round( BasePoints × CaptainMult (2x) × DoubleMult (2x) × TripleMult (3x) × SuperBonusMult (1.5x if all 5 categories score &gt; 0) )</div>
+                  <div style={{ color: '#10b981', fontWeight: 700 }}>MultipliedPoints = Round( BasePoints × CaptainMult (2x) × DoubleMult (2x) × TripleMult (3x) × SuperBonusMult (1.5x if all 5 categories score &gt; 0) )</div>
+
+                  <div style={{ marginTop: '0.5rem', color: '#94a3b8', fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Step 4: Deduct Post-Deadline Penalty (if edited after Main Deadline)</div>
+                  <div style={{ color: '#f87171', fontWeight: 700 }}>MatchTotal = MultipliedPoints − PostDeadlinePenalty (-50 for 1st edited match, -25 each additional)</div>
                 </div>
                 <ul style={{ paddingLeft: '1.2rem', display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
                   <li><strong>Bomb_Category:</strong> 2x if a Bomb power-up is active on that category, else 1x.</li>
                   <li><strong>Match Multipliers:</strong> Captain (2x), Double (2x), Triple (3x) multiply base match points.</li>
                   <li><strong>Super Bonus:</strong> 1.5x multiplier applied if all 5 categories earn &gt; 0 points.</li>
+                  <li><strong>Post-Deadline Penalty:</strong> Deducted <em>after</em> all multipliers (e.g., 170 × 2 − 50 = 290 pts).</li>
                 </ul>
               </div>
 
-              {/* Deadlines, Intelligent Autofill & Second Chance */}
+              {/* Single Main Deadline, Autofill & Post-Deadline Penalty Edits */}
               <div style={{ background: 'rgba(255,255,255,0.03)', padding: '1rem', borderRadius: '10px', borderLeft: '4px solid var(--primary)' }}>
-                <h4 style={{ color: 'var(--primary)', marginBottom: '0.5rem', fontSize: '1rem' }}>⏰ Deadlines, Intelligent Autofill & Second Chance Window</h4>
-                <p><strong>Main Deadline:</strong> Locks before Game 1 Kickoff. Unsubmitted players automatically receive Intelligent Default Predictions with the following rules:</p>
+                <h4 style={{ color: 'var(--primary)', marginBottom: '0.5rem', fontSize: '1rem' }}>⏰ Single Main Deadline, Autofill & Post-Deadline Edits</h4>
+                <p><strong>Main Deadline:</strong> Locks at the kickoff time of the first match. Unsubmitted players automatically receive Intelligent Default Predictions for all 5 matches:</p>
                 <ul style={{ paddingLeft: '1.2rem', marginTop: '0.35rem', display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.85rem' }}>
-                  <li>Team positioned higher in the points table at the start of the matchweek will be autofilled for <strong>Match Result, First Goal, and Greater Possession</strong>.</li>
-                  <li>Scoreline will be filled <strong>3-0</strong> in favour of the higher ranked team.</li>
-                  <li><strong>Safe bet</strong> will always be set for the Home team and <strong>Wild Category</strong> will remain None.</li>
-                  <li><strong>Captain</strong> will be selected as the last match of the matchweek, so that it can be edited before the second deadline.</li>
-                  <li><strong>Gamble</strong> and other features remain unselected.</li>
+                  <li>Team positioned higher in the points table at the start of the matchweek is autofilled for <strong>Match Result, First Goal, and Greater Possession</strong>.</li>
+                  <li>Scoreline is filled <strong>3-0</strong> in favour of the higher ranked team, <strong>Safe bet</strong> is set to Home, and <strong>Wild Category</strong> remains None.</li>
+                  <li><strong>Captain</strong> defaults to the last match; <strong>Gamble</strong> and <strong>Power-Ups</strong> remain unselected.</li>
                 </ul>
-                <p style={{ marginTop: '0.5rem', fontSize: '0.85rem' }}><strong>Second Chance Window:</strong> Players with default predictions can edit Games 4 & 5 before the Game 4 Kickoff deadline!</p>
+                <p style={{ marginTop: '0.6rem', fontSize: '0.85rem' }}><strong>Post-Deadline Edits (With Penalty):</strong> After the Main Deadline, <strong>everyone</strong> (whether submitted early or autofilled) can still edit any match before that match&apos;s individual kickoff time for a points deduction applied after multipliers:</p>
+                <ul style={{ paddingLeft: '1.2rem', marginTop: '0.25rem', display: 'flex', flexDirection: 'column', gap: '0.2rem', fontSize: '0.85rem' }}>
+                  <li><strong>1 match changed:</strong> -50 pts</li>
+                  <li><strong>2 matches changed:</strong> -75 pts</li>
+                  <li><strong>3 matches changed:</strong> -100 pts</li>
+                  <li><strong>4 matches changed:</strong> -125 pts</li>
+                </ul>
+                <p style={{ marginTop: '0.45rem', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                  <strong>Per-Game Privacy:</strong> Everyone&apos;s predictions for each match remain hidden until that game&apos;s kickoff time.
+                </p>
+                <p style={{ marginTop: '0.35rem', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                  <strong>Captain, Gamble &amp; Power-Ups After Main Deadline:</strong> If applied to a match that has already kicked off, they are locked. If applied to an upcoming match, you can shift them to another upcoming match (Gamble points cannot be modified, and already-activated Power-Ups cannot be deactivated). You can also activate <strong>new Power-Ups</strong> on upcoming matches by spending Battle Points. Any match affected by an edit, shift, or new activation counts toward the penalty.
+                </p>
               </div>
 
             </div>
@@ -736,8 +955,60 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
       )}
 
       {prediction?.isAutofilled && (
-        <div className="card" style={{ background: 'rgba(56, 189, 248, 0.1)', color: 'var(--primary)', border: '1px solid rgba(56, 189, 248, 0.3)', marginBottom: '1.5rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem' }}>
-          <AlertCircle size={16} /> Default predictions autofilled based on team ranks. {isSecondChanceActive ? 'Second Chance Deadline is active: Games 1-3 are locked, but you can edit Games 4 & 5 before Deadline 2!' : ''}
+        <div className="card" style={{ background: 'rgba(56, 189, 248, 0.1)', color: 'var(--primary)', border: '1px solid rgba(56, 189, 248, 0.3)', marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem' }}>
+          <AlertCircle size={16} /> Main deadline passed: default predictions were autofilled for all matches based on team standings.
+        </div>
+      )}
+
+      {deadline1Passed && !allMatchesKickedOff && (
+        <div className="card" style={{ background: 'rgba(245, 158, 11, 0.1)', color: 'var(--warning)', border: '1px solid rgba(245, 158, 11, 0.35)', marginBottom: '1.5rem', fontSize: '0.88rem', lineHeight: 1.5 }}>
+          <div style={{ fontWeight: 700, marginBottom: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+            <AlertCircle size={16} /> Post-Deadline Individual Match Editing (Penalty Active)
+          </div>
+          <div>
+            You can edit prediction values for any upcoming match before its individual kickoff time, activate new Power-Ups on upcoming matches (costs BP), or shift Captain, Gamble, and active Power-Ups from an upcoming match to another upcoming match (marks both affected matches; Gamble points cannot change and active Power-Ups cannot be deactivated).
+            Penalty deducted <strong>after multipliers</strong>: <strong>1 match: -50</strong> | <strong>2 matches: -75</strong> | <strong>3 matches: -100</strong> | <strong>4 matches: -125</strong>.
+          </div>
+          {getMovablePowerUps().length > 0 && (
+            <div style={{ marginTop: '0.65rem', padding: '0.65rem 0.85rem', background: 'rgba(0,0,0,0.22)', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.08)' }}>
+              <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--primary)', marginBottom: '0.4rem' }}>
+                ⚡ Shift Movable Power-Ups Between Upcoming Matches:
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.65rem' }}>
+                {getMovablePowerUps().map((pu, pIdx) => {
+                  const currentMatchIdStr = pu.matchId.toString();
+                  const upcomingOptions = (matchweek.matches || []).filter(m => !checkIfMatchLocked(m._id));
+                  return (
+                    <div key={`${currentMatchIdStr}-${pu.type}-${pu.category || ''}-${pIdx}`} style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.78rem', background: 'rgba(255,255,255,0.04)', padding: '0.3rem 0.55rem', borderRadius: '6px' }}>
+                      <span style={{ fontWeight: 700, color: 'var(--text-main)' }}>
+                        {pu.type}{pu.type === 'Bomb' && pu.category ? ` (${pu.category})` : ''}:
+                      </span>
+                      <select
+                        className="form-input"
+                        style={{ padding: '0.2rem 0.4rem', fontSize: '0.75rem', width: 'auto', minWidth: '175px' }}
+                        value={currentMatchIdStr}
+                        onChange={(e) => shiftPowerUpToMatch(currentMatchIdStr, pu.type, pu.category || null, e.target.value)}
+                      >
+                        {upcomingOptions.map((m) => (
+                          <option key={m._id} value={m._id.toString()}>
+                            {m.homeTeam} vs {m.awayTeam}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          <div style={{ marginTop: '0.45rem', fontSize: '0.82rem', color: 'var(--text-main)' }}>
+            Current post-deadline edits saved: <strong>{postDeadlineSummary.alreadyEditedCount}</strong> (-{postDeadlineSummary.existingPenalty} pts)
+            {postDeadlineSummary.newlyChangedMatchIds.size > 0 && (
+              <span style={{ color: 'var(--danger)', fontWeight: 700, marginLeft: '0.75rem' }}>
+                • Pending save: {postDeadlineSummary.projectedEditedCount} match(es) modified ➔ Total Penalty: -{postDeadlineSummary.projectedPenalty} pts
+              </span>
+            )}
+          </div>
         </div>
       )}
 
@@ -761,6 +1032,10 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
               if (!match) return null;
 
               const isMatchLocked = checkIfMatchLocked(match._id);
+              const matchIdStr = match._id.toString();
+              const isAlreadyPostEdited = Boolean(singlePred.isPostDeadlineEdited);
+              const isPendingPostEdit = deadline1Passed && postDeadlineSummary.newlyChangedMatchIds.has(matchIdStr);
+              const matchPenalty = Number(singlePred.postDeadlinePenalty) || 0;
 
               const isCaptain = prediction.captainMatchId === match._id;
               const isGamble = prediction.gamble?.active &&
@@ -791,7 +1066,16 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
                         <span className="badge badge-danger" style={{ fontSize: '0.65rem' }}>BATTLE MATCH</span>
                       )}
                       {isMatchLocked && (
-                        <span className="badge badge-warning" style={{ fontSize: '0.65rem' }}>LOCKED</span>
+                        <span className="badge badge-warning" style={{ fontSize: '0.65rem' }}>LOCKED (KICKED OFF)</span>
+                      )}
+                      {!isMatchLocked && deadline1Passed && (
+                        <span className="badge badge-info" style={{ fontSize: '0.65rem' }}>EDITABLE (PENALTY)</span>
+                      )}
+                      {isAlreadyPostEdited && (
+                        <span className="badge badge-danger" style={{ fontSize: '0.65rem' }}>EDITED (-{matchPenalty} PTS)</span>
+                      )}
+                      {!isAlreadyPostEdited && isPendingPostEdit && (
+                        <span className="badge badge-danger" style={{ fontSize: '0.65rem' }}>PENDING EDIT</span>
                       )}
                     </div>
 
@@ -802,10 +1086,11 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
                         className={`btn ${isCaptain ? 'btn-primary' : 'btn-secondary'}`}
                         style={{ padding: '0.3rem 0.65rem', fontSize: '0.75rem', borderColor: isCaptain ? 'transparent' : 'rgba(245, 158, 11, 0.3)', color: isCaptain ? 'var(--bg-darker)' : 'var(--warning)' }}
                         onClick={() => {
-                          if (isMatchLocked) return;
+                          if (isMatchLocked || isCaptainLockedPostDeadline) return;
                           setPrediction({ ...prediction, captainMatchId: match._id });
                         }}
-                        disabled={isMatchLocked}
+                        disabled={isMatchLocked || isCaptainLockedPostDeadline}
+                        title={isCaptainLockedPostDeadline ? 'Captain is locked because its match already kicked off' : 'Select Captain match (2x)'}
                       >
                         ★ Captain (2x)
                       </button>
@@ -822,7 +1107,8 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
                             background: isGamble ? 'var(--danger)' : 'transparent'
                           }}
                           onClick={() => toggleGamble(match._id)}
-                          disabled={isMatchLocked}
+                          disabled={isMatchLocked || isGambleLockedPostDeadline}
+                          title={isGambleLockedPostDeadline ? 'Gamble cannot be activated or moved from a kicked-off match after Main Deadline' : 'Apply or move Gamble'}
                         >
                           🎲 Gamble
                         </button>
@@ -840,7 +1126,7 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
                               onFocus={(e) => e.target.select()}
                               onChange={handleGamblePointsInputChange}
                               onBlur={handleGamblePointsInputChange}
-                              disabled={isMatchLocked}
+                              disabled={deadline1Passed || isMatchLocked}
                               required
                             />
                           </div>
@@ -850,11 +1136,11 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
                       {/* Power Ups */}
                       {/* Bombs Button & Dropdown (Just after Gamble button & before Double button) */}
                       {(() => {
-                        const matchIdStr = match._id.toString();
                         const selectedBombCategories = (prediction.marketPowerUps || [])
                           .filter((pu) => pu.matchId.toString() === matchIdStr && pu.type === 'Bomb')
                           .map((pu) => pu.category);
                         const isDropdownOpen = openBombDropdownMatchId === matchIdStr;
+                        const bombButtonDisabled = isMatchLocked;
 
                         return (
                           <div style={{ position: 'relative', display: 'inline-block' }}>
@@ -868,10 +1154,10 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
                                 background: selectedBombCategories.length > 0 ? 'var(--accent)' : 'transparent'
                               }}
                               onClick={() => {
-                                if (isMatchLocked) return;
+                                if (bombButtonDisabled) return;
                                 setOpenBombDropdownMatchId(isDropdownOpen ? null : matchIdStr);
                               }}
-                              disabled={isMatchLocked}
+                              disabled={bombButtonDisabled}
                               title="Stake 1 BP per category to get a 2x points multiplier on that category"
                             >
                               💣 Bombs {selectedBombCategories.length > 0 ? `(${selectedBombCategories.length} BP)` : ''}
@@ -912,7 +1198,7 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
                                 ].map((catItem) => {
                                   const isChecked = selectedBombCategories.includes(catItem.key);
                                   return (
-                                    <label key={catItem.key} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem', cursor: 'pointer', userSelect: 'none' }}>
+                                    <label key={catItem.key} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem', cursor: isMatchLocked ? 'not-allowed' : 'pointer', userSelect: 'none', opacity: isMatchLocked ? 0.5 : 1 }}>
                                       <input
                                         type="checkbox"
                                         checked={isChecked}
@@ -1129,7 +1415,13 @@ function PredictionForm({ user, groupId, standing, onPointsUpdate }) {
               onClick={handleSubmitPredictions}
               disabled={submitting || isLocked}
             >
-              {submitting ? 'Saving...' : (isSecondChanceActive ? 'Save Second Chance Predictions' : 'Submit / Save Predictions')}
+              {submitting
+                ? 'Saving...'
+                : (deadline1Passed && !isLocked
+                    ? (postDeadlineSummary.newlyChangedMatchIds.size > 0
+                        ? `Save Post-Deadline Edits (-${postDeadlineSummary.projectedPenalty} pts Penalty)`
+                        : 'Save Post-Deadline Edits (Edit an Upcoming Match Above)')
+                    : 'Submit / Save Predictions')}
             </button>
           </div>
 
